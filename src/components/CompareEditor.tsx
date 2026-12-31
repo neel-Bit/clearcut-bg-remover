@@ -993,7 +993,7 @@ export function CompareEditor({
                 aria-hidden="true"
                 draggable={false}
                 className={`pointer-events-none absolute inset-0 h-full w-full object-cover ${
-                  mode === 'circle' ? 'opacity-35' : 'opacity-30'
+                  mode === 'circle' ? 'opacity-22' : 'opacity-30'
                 }`}
               />
             )}

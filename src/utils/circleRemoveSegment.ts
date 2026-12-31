@@ -481,11 +481,11 @@ function computeGeodesicDistance(
       if (nx < 0 || nx >= gw || ny < 0 || ny >= gh) return
       const v = ny * gw + nx
       if (!activeMask[v]) return
-      const colorStep = labDistance(uL, uA, uB, gL[v], gA[v], gB[v], 0.65)
+      const colorStep = labDistance(uL, uA, uB, gL[v], gA[v], gB[v], 0.80)
       const gradWall = (grad[u] + grad[v]) * 0.5
       // Quadratic barrier strongly penalizes crossing object silhouettes while
       // letting paths glide freely across gently shaded skin, hair, or walls.
-      const edgeCost = (colorStep * colorStep * 0.085 + gradWall * 0.42) * edgeScale
+      const edgeCost = (colorStep * colorStep * 0.095 + gradWall * 0.46) * edgeScale
       const nextDist = d + stepLen * (spatialCost + edgeCost)
       if (nextDist < dist[v]) {
         dist[v] = nextDist
@@ -906,23 +906,36 @@ export function computeCircleRemoveMask(input: CircleRemoveInput): CircleRemoveR
   let keepOutsideAiCount = 0
 
   // First pass: check how strongly outside pixels belong to the currently kept object
+  // AND detect whether we are refining an already-cutout image (has transparent bg pixels).
   let outsideCount = 0
   let outsideVisibleCount = 0
+  let removedInsideCount = 0
+  let removedOutsideCount = 0
+  let visibleInsideCount = 0
   for (let i = 0; i < total; i += 1) {
     if (!polyMask[i]) {
       outsideCount += 1
       if (gCurA[i] >= 0.45) outsideVisibleCount += 1
+      if (gCurA[i] < 0.22) removedOutsideCount += 1
       if (gAiA[i] >= 0.65) keepOutsideAiCount += 1
+    } else {
+      if (gCurA[i] < 0.22) removedInsideCount += 1
+      if (gCurA[i] >= 0.45) visibleInsideCount += 1
     }
   }
 
   const hasVisibleOutside = outsideVisibleCount >= 16
   const hasAiOutside = keepOutsideAiCount >= 16
+  // Mode B (Refining an existing AI cutout): transparent background pixels already exist.
+  // Any leftover visible pixels the user deliberately circles inside the loop are likely
+  // AI mistakes (e.g., brown door sliver behind ear, cyan triangle beside hair), so do NOT
+  // let the stale AI mask shield them! Instead, seed REMOVE from already-removed pixels.
+  const isRefiningCutout = removedInsideCount >= 12 || removedOutsideCount >= 40
 
   // Check if any pixel inside the loop is strongly connected to high-confidence
-  // outside AI foreground (e.g., user sloppily looped over half the person's ear/head!).
+  // outside AI foreground (ONLY used on full uncut photos where AI hasn't run yet).
   const aiConnected = new Uint8Array(total)
-  if (hasAiOutside) {
+  if (!isRefiningCutout && hasAiOutside) {
     const q = new Int32Array(total)
     let h = 0
     let t = 0
@@ -938,9 +951,9 @@ export function computeCircleRemoveMask(input: CircleRemoveInput): CircleRemoveR
       const uy = (u - ux) / gw
       const push = (v: number) => {
         if (aiConnected[v]) return
-        // Must remain high-confidence AI foreground AND not jump a huge color edge
-        if (gAiA[v] < 0.78) return
-        if (labDistance(gL[u], gA[u], gB[u], gL[v], gA[v], gB[v], 0.6) > 28) return
+        // Tight color step prevents leaking from ear skin onto a warm brown door
+        if (gAiA[v] < 0.80) return
+        if (labDistance(gL[u], gA[u], gB[u], gL[v], gA[v], gB[v], 0.80) > 15) return
         aiConnected[v] = 1
         q[t++] = v
       }
@@ -951,7 +964,7 @@ export function computeCircleRemoveMask(input: CircleRemoveInput): CircleRemoveR
     }
   }
 
-  // Assign definite KEEP seeds outside the loop & definite REMOVE core inside the loop
+  // Assign definite KEEP seeds outside the loop & definite REMOVE seeds inside
   const removeDepthThreshold =
     interiorBorderCount === 0
       ? 0
@@ -960,20 +973,27 @@ export function computeCircleRemoveMask(input: CircleRemoveInput): CircleRemoveR
   for (let i = 0; i < total; i += 1) {
     if (!polyMask[i]) {
       // Outside the rough loop: visible kept pixels outside the brush ribbon are KEEP seeds
-      if (!strokeBand[i] && (!hasVisibleOutside || gCurA[i] >= 0.5)) {
+      if (!strokeBand[i] && (!hasVisibleOutside || gCurA[i] >= 0.55)) {
         trimap[i] = 1
         keepSeedCount += 1
       }
       continue
     }
 
-    // Inside the rough loop:
-    // If pixel is strongly AI-connected to the kept object outside, keep it UNCERTAIN
-    // (or protect it softly) instead of blindly forcing it to definiteRemove!
-    const isStrongKeepSubject = aiConnected[i] === 1 && gAiA[i] >= 0.88 && normSens <= 0.78
+    // Already-removed transparent pixels inside the loop are guaranteed background!
+    // Seeding them as definite REMOVE lets the geodesic barrier match adjacent leftover
+    // slivers (like brown door behind ear or cyan next to hair) directly to the true bg.
+    if (isRefiningCutout && gCurA[i] < 0.22) {
+      trimap[i] = 2
+      removeSeedCount += 1
+      continue
+    }
+
+    // On uncut photos only, softly protect strong AI-connected foreground subjects
+    const isStrongKeepSubject =
+      !isRefiningCutout && aiConnected[i] === 1 && gAiA[i] >= 0.88 && normSens <= 0.78
 
     if (interiorBorderCount === 0) {
-      // User circled almost the whole ROI with no outside edge inside the image
       if (!isStrongKeepSubject) {
         trimap[i] = 2
         removeSeedCount += 1
@@ -989,12 +1009,24 @@ export function computeCircleRemoveMask(input: CircleRemoveInput): CircleRemoveR
     }
   }
 
+  // When refining an existing cutout where almost the whole circle sits on visible
+  // leftover clutter touching already-removed bg outside the loop, allow the outer
+  // already-removed pixels right along the ROI to act as REMOVE color/geodesic anchors.
+  if (isRefiningCutout && removeSeedCount < 16 && removedOutsideCount >= 16) {
+    for (let i = 0; i < total; i += 1) {
+      if (!polyMask[i] && gCurA[i] < 0.15) {
+        trimap[i] = 2
+        removeSeedCount += 1
+      }
+    }
+  }
+
   // Fallback if the loop is tiny and entirely covered by the stroke band:
   // force the deepest core pixels inside the loop to be definiteRemove seeds.
   if (removeSeedCount < 10 && polyArea > 20) {
     const coreCut = Math.max(1, Math.floor(maxDepth * 0.65))
     for (let i = 0; i < total; i += 1) {
-      if (polyMask[i] && distFromBorder[i] >= coreCut && gAiA[i] < 0.92) {
+      if (polyMask[i] && distFromBorder[i] >= coreCut && (isRefiningCutout || gAiA[i] < 0.92)) {
         trimap[i] = 2
         removeSeedCount += 1
       }
@@ -1004,11 +1036,16 @@ export function computeCircleRemoveMask(input: CircleRemoveInput): CircleRemoveR
   // Also ensure we have at least some keep seeds outside if outside had visible area
   if (keepSeedCount < 12 && outsideCount >= 16) {
     for (let i = 0; i < total; i += 1) {
-      if (!polyMask[i] && (!hasVisibleOutside || gCurA[i] >= 0.35)) {
+      if (!polyMask[i] && (!hasVisibleOutside || gCurA[i] >= 0.4)) {
         trimap[i] = 1
         keepSeedCount += 1
       }
     }
+  }
+
+  // If refining a loop that has almost no visible pixels left inside, just clean it out
+  if (isRefiningCutout && visibleInsideCount < 8) {
+    return null
   }
 
   // If there are NO adjacent kept pixels to protect (e.g. user circled floating clutter
@@ -1039,8 +1076,8 @@ export function computeCircleRemoveMask(input: CircleRemoveInput): CircleRemoveR
   // Compute Geodesic Edge-Barrier distances from KEEP seeds and REMOVE seeds
   const activeMask = new Uint8Array(total)
   activeMask.fill(1)
-  const edgeScale = 1.15 - normSens * 0.45 // lower sensitivity => stronger object edge walls
-  const spatialCost = 0.35
+  const edgeScale = 1.25 - normSens * 0.45 // lower sensitivity => stronger object edge walls
+  const spatialCost = isRefiningCutout ? 0.25 : 0.35
   const geoKeep = computeGeodesicDistance(
     trimap,
     1,
@@ -1068,15 +1105,19 @@ export function computeCircleRemoveMask(input: CircleRemoveInput): CircleRemoveR
     spatialCost,
   )
 
-  // Build multi-tone CIE L*a*b* color models for KEEP (outside object) & REMOVE (interior clutter)
+  // Build multi-tone CIE L*a*b* color models for KEEP (outside object) & REMOVE (background)
   const keepIdx: number[] = []
   const remIdx: number[] = []
   const sampleStep = total > 45000 ? 2 : 1
   for (let gy = 0; gy < gh; gy += sampleStep) {
     for (let gx = 0; gx < gw; gx += sampleStep) {
       const i = gy * gw + gx
-      if (trimap[i] === 1) keepIdx.push(i)
-      else if (trimap[i] === 2) remIdx.push(i)
+      if (trimap[i] === 1) {
+        keepIdx.push(i)
+      } else if (trimap[i] === 2 || (isRefiningCutout && !polyMask[i] && gCurA[i] < 0.15)) {
+        // Also learn colors from adjacent already-removed bg pixels outside the loop
+        remIdx.push(i)
+      }
     }
   }
 
@@ -1096,10 +1137,17 @@ export function computeCircleRemoveMask(input: CircleRemoveInput): CircleRemoveR
   const kp = packLab(keepIdx)
   const rm = packLab(remIdx)
   const keepClusters = buildLabClusters(kp.sL, kp.sA, kp.sB, keepIdx.length, 6)
-  const removeClusters = buildLabClusters(rm.sL, rm.sA, rm.sB, remIdx.length, 6)
+  // More background clusters capture diverse clutter (cyan wall + brown door + metal frame + dark jacket)
+  const removeClusters = buildLabClusters(
+    rm.sL,
+    rm.sA,
+    rm.sB,
+    remIdx.length,
+    isRefiningCutout ? 8 : 6,
+  )
 
-  // Combine Geodesic Edge-Barrier + Perceptual Color Model + AI Subject Continuity
-  const lightnessW = 0.62 - normSens * 0.16
+  // Higher lightness weight keeps shadowed brown wood door distinct from bright peach ear skin
+  const lightnessW = (isRefiningCutout ? 0.80 : 0.68) - normSens * 0.14
   // Positive sensitivity bias shifts borderline pixels toward REMOVE
   const sensBias = (normSens - 0.5) * 4.4
 
@@ -1123,24 +1171,21 @@ export function computeCircleRemoveMask(input: CircleRemoveInput): CircleRemoveR
     const gR = geoRemove[i]
     const gSum = gK + gR
     const geoRatio = gSum > 1e-4 ? (gK - gR) / gSum : 0
-    const geoScore = geoRatio * 2.5
+    const geoScore = geoRatio * (isRefiningCutout ? 3.2 : 2.5)
 
     // 2. Multi-cluster CIE L*a*b* color affinity margin
-    // When a pixel strongly matches the kept object's colors AND does NOT match
-    // any color inside the removal core (e.g., green shoe tabs against a coral wall),
-    // rescue it even across an internal object seam (white lining -> green leather).
     const dK = minClusterDist(gL[i], gA[i], gB[i], keepClusters, lightnessW)
     const dR = minClusterDist(gL[i], gA[i], gB[i], removeClusters, lightnessW)
-    const colorMargin = clamp((dK - dR) / 9.0, -3.2, 3.2) * 1.95
-    const distinctKeepBonus = dK < 14 && dR > 22 ? -clamp((dR - 22) / 14, 0, 2.2) : 0
+    const colorMargin = clamp((dK - dR) / 8.5, -3.4, 3.4) * (isRefiningCutout ? 2.15 : 1.95)
+    // Rescue distinct kept-object sub-parts (e.g., green shoe tabs on coral wall),
+    // but only when NOT strongly matching the already-removed background!
+    const distinctKeepBonus = dK < 13 && dR > 20 ? -clamp((dR - 20) / 14, 0, 2.2) : 0
 
-    // 3. AI continuity prior: ONLY rescues pixels genuinely connected to the
-    //    outside kept subject, so detached clutter (e.g. a jacket on the wall)
-    //    still gets removed cleanly!
-    const aiPrior = aiConnected[i] ? -(gAiA[i] - 0.45) * 3.0 : 0
+    // 3. AI continuity prior: ONLY on uncut photos so leftover AI errors stay removable!
+    const aiPrior = !isRefiningCutout && aiConnected[i] ? -(gAiA[i] - 0.45) * 3.0 : 0
 
     // 4. Slight preference inside the user's loop away from the boundary edge
-    const depthNudge = distFromBorder[i] > strokeRadiusGrid ? 0.35 : -0.2
+    const depthNudge = distFromBorder[i] > strokeRadiusGrid ? 0.35 : isRefiningCutout ? 0.1 : -0.2
 
     const logit = geoScore + colorMargin + distinctKeepBonus + aiPrior + depthNudge + sensBias
     const p = 1 / (1 + Math.exp(-logit))
@@ -1150,7 +1195,7 @@ export function computeCircleRemoveMask(input: CircleRemoveInput): CircleRemoveR
 
   // Bilateral edge-weighted MRF relaxation (6 iterations)
   // Snaps the KEEP/REMOVE seam tightly onto crisp real image contours.
-  const sigma = 7.5 + normSens * 4.5
+  const sigma = (isRefiningCutout ? 6.5 : 7.5) + normSens * 4.0
   const invTwoSigmaSq = 1 / (2 * sigma * sigma)
   const wRight = new Float32Array(total)
   const wDown = new Float32Array(total)
@@ -1159,11 +1204,11 @@ export function computeCircleRemoveMask(input: CircleRemoveInput): CircleRemoveR
     for (let gx = 0; gx < gw; gx += 1) {
       const i = row + gx
       if (gx < gw - 1) {
-        const d = labDistance(gL[i], gA[i], gB[i], gL[i + 1], gA[i + 1], gB[i + 1], 0.65)
+        const d = labDistance(gL[i], gA[i], gB[i], gL[i + 1], gA[i + 1], gB[i + 1], 0.80)
         wRight[i] = Math.exp(-d * d * invTwoSigmaSq)
       }
       if (gy < gh - 1) {
-        const d = labDistance(gL[i], gA[i], gB[i], gL[i + gw], gA[i + gw], gB[i + gw], 0.65)
+        const d = labDistance(gL[i], gA[i], gB[i], gL[i + gw], gA[i + gw], gB[i + gw], 0.80)
         wDown[i] = Math.exp(-d * d * invTwoSigmaSq)
       }
     }
