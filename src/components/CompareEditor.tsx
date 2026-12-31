@@ -30,10 +30,10 @@ import {
   extractSourceImageData,
   paintMaskStroke,
   restoreMaskAlpha,
-  samplePatchColor,
+  samplePatchLab,
   snapshotMaskAlpha,
+  type LabColor,
   type Point,
-  type RGB,
 } from '../utils/maskCanvas'
 
 interface CompareEditorProps {
@@ -79,8 +79,9 @@ export function CompareEditor({
   const undoStackRef = useRef<Uint8Array[]>([])
   const redoStackRef = useRef<Uint8Array[]>([])
   const lastPointerRef = useRef<Point | null>(null)
-  const strokeSeedRef = useRef<RGB | null>(null)
+  const strokeSeedRef = useRef<LabColor | null>(null)
   const lassoPointsRef = useRef<Point[]>([])
+  const lassoRectRef = useRef<{ width: number; height: number } | null>(null)
   const isDrawingRef = useRef(false)
   const toolbarRef = useRef<HTMLDivElement | null>(null)
 
@@ -90,7 +91,7 @@ export function CompareEditor({
   const [brushRadius, setBrushRadius] = useState(24) // display px radius (diameter = 2 * radius)
   const [brushSoftness, setBrushSoftness] = useState(35) // 0..100
   const [edgeDetect, setEdgeDetect] = useState(true)
-  const [edgeTolerance, setEdgeTolerance] = useState(24) // 8..60
+  const [edgeTolerance, setEdgeTolerance] = useState(30) // 8..60
   const [showGuide, setShowGuide] = useState(true)
 
   const [cursorPos, setCursorPos] = useState<{ x: number; y: number; visible: boolean }>({
@@ -310,6 +311,7 @@ export function CompareEditor({
     if (brushShape === 'lasso') {
       const startPt: Point = { x: coords.displayX, y: coords.displayY }
       lassoPointsRef.current = [startPt]
+      lassoRectRef.current = { width: coords.rectWidth, height: coords.rectHeight }
       setLassoPreview({
         points: [startPt],
         width: coords.rectWidth,
@@ -323,7 +325,7 @@ export function CompareEditor({
     lastPointerRef.current = { x: coords.canvasX, y: coords.canvasY }
     strokeSeedRef.current =
       edgeDetect && sourceDataRef.current
-        ? samplePatchColor(sourceDataRef.current, coords.canvasX, coords.canvasY)
+        ? samplePatchLab(sourceDataRef.current, coords.canvasX, coords.canvasY)
         : null
 
     paintMaskStroke({
@@ -338,7 +340,7 @@ export function CompareEditor({
       edgeDetect,
       tolerance: edgeTolerance,
       source: sourceDataRef.current,
-      seed: strokeSeedRef.current,
+      seedLab: strokeSeedRef.current,
     })
     renderPreview()
     setHasEdits(true)
@@ -359,6 +361,7 @@ export function CompareEditor({
       if (!last || Math.hypot(coords.displayX - last.x, coords.displayY - last.y) >= 4) {
         const nextPt = { x: coords.displayX, y: coords.displayY }
         pts.push(nextPt)
+        lassoRectRef.current = { width: coords.rectWidth, height: coords.rectHeight }
         setLassoPreview({
           points: [...pts],
           width: coords.rectWidth,
@@ -384,7 +387,7 @@ export function CompareEditor({
       edgeDetect,
       tolerance: edgeTolerance,
       source: sourceDataRef.current,
-      seed: strokeSeedRef.current,
+      seedLab: strokeSeedRef.current,
     })
     lastPointerRef.current = { x: coords.canvasX, y: coords.canvasY }
     renderPreview()
@@ -398,14 +401,15 @@ export function CompareEditor({
 
     if (brushShape === 'lasso') {
       const pts = lassoPointsRef.current
-      const preview = lassoPreview
+      const rect = lassoRectRef.current
       lassoPointsRef.current = []
+      lassoRectRef.current = null
       setLassoPreview(null)
 
-      if (pts.length >= 3 && preview && preview.width > 0 && preview.height > 0) {
+      if (pts.length >= 3 && rect && rect.width > 0 && rect.height > 0) {
         const maskCanvas = maskCanvasRef.current
-        const scaleX = maskCanvas.width / preview.width
-        const scaleY = maskCanvas.height / preview.height
+        const scaleX = maskCanvas.width / rect.width
+        const scaleY = maskCanvas.height / rect.height
         const scaledPoints = pts.map((p) => ({ x: p.x * scaleX, y: p.y * scaleY }))
 
         pushUndoSnapshot()
