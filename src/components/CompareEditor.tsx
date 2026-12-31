@@ -14,6 +14,7 @@ import {
   Eraser,
   Eye,
   EyeOff,
+  Hand,
   Image as ImageIcon,
   ImagePlus,
   Lasso,
@@ -25,6 +26,8 @@ import {
   Undo2,
   WandSparkles,
   X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react'
 import type { BackgroundPreset, InferenceEngine } from '../types/worker'
 import type { SmartSelectResponse } from '../workers/smartSelect.worker'
@@ -63,6 +66,9 @@ const DEFAULT_CUSTOM_HEX = '#0F766E'
 const MAX_HISTORY = 14
 const DEFAULT_CIRCLE_BRUSH_SIZE = 42
 const MIN_SELECTION_PREVIEW_MS = 650
+const MIN_ZOOM = 1
+const MAX_ZOOM = 6
+const ZOOM_STEP = 0.5
 
 export function CompareEditor({
   originalImg,
@@ -102,6 +108,13 @@ export function CompareEditor({
   const smartJobIdRef = useRef(0)
   const pendingApplyTimerRef = useRef<number | null>(null)
   const toastTimerRef = useRef<number | null>(null)
+  const zoomRef = useRef(1)
+  const panRef = useRef<Point>({ x: 0, y: 0 })
+  const isPanningRef = useRef(false)
+  const panStartRef = useRef<{ clientX: number; clientY: number; panX: number; panY: number } | null>(
+    null,
+  )
+  const spaceDownRef = useRef(false)
 
   const [mode, setMode] = useState<EditorMode>('compare')
   const [brushAction, setBrushAction] = useState<BrushAction>('restore')
@@ -111,6 +124,13 @@ export function CompareEditor({
   const [edgeDetect, setEdgeDetect] = useState(true)
   const [edgeTolerance, setEdgeTolerance] = useState(30) // 8..60
   const [showGuide, setShowGuide] = useState(true)
+
+  // Zoom & pan state for inspecting and cleaning fine edges
+  const [zoom, setZoom] = useState(1)
+  const [pan, setPan] = useState<Point>({ x: 0, y: 0 })
+  const [panToolActive, setPanToolActive] = useState(false)
+  const [isSpaceDown, setIsSpaceDown] = useState(false)
+  const [isPanning, setIsPanning] = useState(false)
 
   // Circle to Remove state (rough circle -> auto-detect kept object -> remove rest)
   const [circleBrushSize, setCircleBrushSize] = useState(DEFAULT_CIRCLE_BRUSH_SIZE)
@@ -273,7 +293,7 @@ export function CompareEditor({
   }, [])
 
   const runCircleRemoveDetection = useCallback(
-    (pts: Point[], rect: { width: number; height: number }) => {
+    (pts: Point[], rect: { width: number; height: number }, zoomLevel: number) => {
       const source = sourceDataRef.current
       const maskCanvas = maskCanvasRef.current
       if (!source || !maskCanvas || pts.length < 3 || rect.width <= 0 || rect.height <= 0) {
@@ -283,7 +303,7 @@ export function CompareEditor({
       const scaleX = maskCanvas.width / rect.width
       const scaleY = maskCanvas.height / rect.height
       const scaledPoints = pts.map((p) => ({ x: p.x * scaleX, y: p.y * scaleY }))
-      const strokeWidthCanvas = circleBrushSize * scaleX
+      const strokeWidthCanvas = (circleBrushSize / Math.max(1, zoomLevel)) * scaleX
 
       const currentAlpha = snapshotMaskAlpha(maskCanvas)
       const aiAlpha = initialAlphaRef.current
@@ -435,18 +455,141 @@ export function CompareEditor({
     onAnnounce('Restored full original photo. Circle any area to remove it.')
   }, [cancelCircleRemove, circlePhase, onAnnounce, pushUndoSnapshot, renderPreview])
 
-  // Keyboard shortcuts when Circle or Brush/Lasso mode is active (Undo/Redo + [ ] size + Esc cancel)
+  // Keep refs in sync for non-passive wheel & pointer listeners
   useEffect(() => {
-    if (mode !== 'brush' && mode !== 'circle') return
+    zoomRef.current = zoom
+  }, [zoom])
+
+  useEffect(() => {
+    panRef.current = pan
+  }, [pan])
+
+  const clampPan = useCallback((nextPan: Point, nextZoom: number, rectW: number, rectH: number): Point => {
+    if (nextZoom <= 1 || rectW <= 0 || rectH <= 0) {
+      return { x: 0, y: 0 }
+    }
+    const minX = rectW * (1 - nextZoom)
+    const minY = rectH * (1 - nextZoom)
+    return {
+      x: Math.max(minX, Math.min(0, nextPan.x)),
+      y: Math.max(minY, Math.min(0, nextPan.y)),
+    }
+  }, [])
+
+  const applyZoomAt = useCallback(
+    (targetZoom: number, anchorX?: number, anchorY?: number) => {
+      const stage = stageRef.current
+      const clampedZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Math.round(targetZoom * 100) / 100))
+      if (!stage) {
+        setZoom(clampedZoom)
+        zoomRef.current = clampedZoom
+        if (clampedZoom <= 1) {
+          setPan({ x: 0, y: 0 })
+          panRef.current = { x: 0, y: 0 }
+          setPanToolActive(false)
+        }
+        return
+      }
+
+      const rect = stage.getBoundingClientRect()
+      const currentZoom = zoomRef.current
+      const currentPan = panRef.current
+      const px = anchorX ?? rect.width * 0.5
+      const py = anchorY ?? rect.height * 0.5
+
+      const imgX = (px - currentPan.x) / currentZoom
+      const imgY = (py - currentPan.y) / currentZoom
+
+      const nextPan = clampPan(
+        {
+          x: px - imgX * clampedZoom,
+          y: py - imgY * clampedZoom,
+        },
+        clampedZoom,
+        rect.width,
+        rect.height,
+      )
+
+      zoomRef.current = clampedZoom
+      panRef.current = nextPan
+      setZoom(clampedZoom)
+      setPan(nextPan)
+      if (clampedZoom <= 1) {
+        setPanToolActive(false)
+      }
+    },
+    [clampPan],
+  )
+
+  const handleZoomIn = useCallback(() => {
+    const next = zoomRef.current + (zoomRef.current >= 2.5 ? 0.75 : ZOOM_STEP)
+    applyZoomAt(next)
+    onAnnounce(`Zoomed to ${Math.round(Math.min(MAX_ZOOM, next) * 100)}%`)
+  }, [applyZoomAt, onAnnounce])
+
+  const handleZoomOut = useCallback(() => {
+    const next = zoomRef.current - (zoomRef.current > 2.5 ? 0.75 : ZOOM_STEP)
+    applyZoomAt(next)
+    onAnnounce(`Zoomed to ${Math.round(Math.max(MIN_ZOOM, next) * 100)}%`)
+  }, [applyZoomAt, onAnnounce])
+
+  const handleResetZoom = useCallback(() => {
+    applyZoomAt(1)
+    onAnnounce('Zoom reset to fit (100%)')
+  }, [applyZoomAt, onAnnounce])
+
+  // Cursor-centered mouse wheel zoom (non-passive so the page doesn't scroll)
+  useEffect(() => {
+    const stage = stageRef.current
+    if (!stage) return
+    const onWheel = (event: WheelEvent) => {
+      event.preventDefault()
+      const rect = stage.getBoundingClientRect()
+      const px = event.clientX - rect.left
+      const py = event.clientY - rect.top
+      const factor = event.deltaY < 0 ? 1.18 : 1 / 1.18
+      applyZoomAt(zoomRef.current * factor, px, py)
+    }
+    stage.addEventListener('wheel', onWheel, { passive: false })
+    return () => stage.removeEventListener('wheel', onWheel)
+  }, [applyZoomAt])
+
+  // Keyboard shortcuts across modes (Zoom + / - / 0, hold Space to pan, Undo/Redo, [ ] size, Esc cancel)
+  useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return
+
+      if (event.code === 'Space' && !event.repeat && zoomRef.current > 1) {
+        event.preventDefault()
+        spaceDownRef.current = true
+        setIsSpaceDown(true)
+        return
+      }
 
       if (event.key === 'Escape' && circlePhase === 'working') {
         event.preventDefault()
         cancelCircleRemove()
         return
       }
+
+      if ((event.key === '+' || event.key === '=') && !event.altKey) {
+        event.preventDefault()
+        handleZoomIn()
+        return
+      }
+      if (event.key === '-' && !event.altKey) {
+        event.preventDefault()
+        handleZoomOut()
+        return
+      }
+      if (event.key === '0' && !event.altKey) {
+        event.preventDefault()
+        handleResetZoom()
+        return
+      }
+
+      if (mode !== 'brush' && mode !== 'circle') return
 
       const mod = event.metaKey || event.ctrlKey
       if (mod && event.key.toLowerCase() === 'z' && !event.shiftKey) {
@@ -474,9 +617,37 @@ export function CompareEditor({
         }
       }
     }
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (event.code === 'Space') {
+        spaceDownRef.current = false
+        setIsSpaceDown(false)
+      }
+    }
+    const onBlur = () => {
+      spaceDownRef.current = false
+      setIsSpaceDown(false)
+      isPanningRef.current = false
+      setIsPanning(false)
+    }
+
     window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [cancelCircleRemove, circlePhase, handleRedo, handleUndo, mode])
+    window.addEventListener('keyup', onKeyUp)
+    window.addEventListener('blur', onBlur)
+    return () => {
+      window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('keyup', onKeyUp)
+      window.removeEventListener('blur', onBlur)
+    }
+  }, [
+    cancelCircleRemove,
+    circlePhase,
+    handleRedo,
+    handleResetZoom,
+    handleUndo,
+    handleZoomIn,
+    handleZoomOut,
+    mode,
+  ])
 
   // Roving tabindex fallback for browsers without native focusgroup support
   useEffect(() => {
@@ -535,22 +706,47 @@ export function CompareEditor({
     const maskCanvas = maskCanvasRef.current
     if (!stage || !maskCanvas) return null
     const rect = stage.getBoundingClientRect()
-    const displayX = Math.max(0, Math.min(rect.width, event.clientX - rect.left))
-    const displayY = Math.max(0, Math.min(rect.height, event.clientY - rect.top))
+    const currentZoom = zoomRef.current
+    const currentPan = panRef.current
+    const screenX = Math.max(0, Math.min(rect.width, event.clientX - rect.left))
+    const screenY = Math.max(0, Math.min(rect.height, event.clientY - rect.top))
+    const displayX = Math.max(0, Math.min(rect.width, (screenX - currentPan.x) / currentZoom))
+    const displayY = Math.max(0, Math.min(rect.height, (screenY - currentPan.y) / currentZoom))
     const scaleX = maskCanvas.width / rect.width
     const scaleY = maskCanvas.height / rect.height
     return {
       rectWidth: rect.width,
       rectHeight: rect.height,
+      screenX,
+      screenY,
       displayX,
       displayY,
       canvasX: displayX * scaleX,
       canvasY: displayY * scaleY,
-      canvasRadius: brushRadius * scaleX,
+      canvasRadius: (brushRadius / currentZoom) * scaleX,
     }
   }
 
   function handlePointerDown(event: ReactPointerEvent<HTMLDivElement>) {
+    const currentZoom = zoomRef.current
+    const wantsPan =
+      currentZoom > 1 &&
+      (event.button === 1 || (event.button === 0 && (panToolActive || spaceDownRef.current)))
+
+    if (wantsPan) {
+      event.preventDefault()
+      event.currentTarget.setPointerCapture(event.pointerId)
+      isPanningRef.current = true
+      setIsPanning(true)
+      panStartRef.current = {
+        clientX: event.clientX,
+        clientY: event.clientY,
+        panX: panRef.current.x,
+        panY: panRef.current.y,
+      }
+      return
+    }
+
     if ((mode !== 'brush' && mode !== 'circle') || event.button !== 0) return
     if (mode === 'circle' && circlePhase === 'working') return
     const coords = getCanvasCoords(event)
@@ -559,7 +755,7 @@ export function CompareEditor({
 
     event.currentTarget.setPointerCapture(event.pointerId)
     isDrawingRef.current = true
-    setCursorPos({ x: coords.displayX, y: coords.displayY, visible: true })
+    setCursorPos({ x: coords.screenX, y: coords.screenY, visible: true })
 
     if (mode === 'circle') {
       setRemovalToast(null)
@@ -614,18 +810,33 @@ export function CompareEditor({
   }
 
   function handlePointerMove(event: ReactPointerEvent<HTMLDivElement>) {
+    if (isPanningRef.current && panStartRef.current && stageRef.current) {
+      const rect = stageRef.current.getBoundingClientRect()
+      const dx = event.clientX - panStartRef.current.clientX
+      const dy = event.clientY - panStartRef.current.clientY
+      const nextPan = clampPan(
+        { x: panStartRef.current.panX + dx, y: panStartRef.current.panY + dy },
+        zoomRef.current,
+        rect.width,
+        rect.height,
+      )
+      panRef.current = nextPan
+      setPan(nextPan)
+      return
+    }
+
     if (mode !== 'brush' && mode !== 'circle') return
     const coords = getCanvasCoords(event)
     if (!coords) return
 
-    setCursorPos({ x: coords.displayX, y: coords.displayY, visible: true })
+    setCursorPos({ x: coords.screenX, y: coords.screenY, visible: true })
 
     if (!isDrawingRef.current) return
 
     if (mode === 'circle' || brushShape === 'lasso') {
       const pts = lassoPointsRef.current
       const last = pts[pts.length - 1]
-      const minStep = mode === 'circle' ? 3 : 4
+      const minStep = (mode === 'circle' ? 3 : 4) / Math.max(1, zoomRef.current)
       if (!last || Math.hypot(coords.displayX - last.x, coords.displayY - last.y) >= minStep) {
         const nextPt = { x: coords.displayX, y: coords.displayY }
         pts.push(nextPt)
@@ -662,6 +873,13 @@ export function CompareEditor({
   }
 
   function handlePointerUp() {
+    if (isPanningRef.current) {
+      isPanningRef.current = false
+      panStartRef.current = null
+      setIsPanning(false)
+      return
+    }
+
     if (!isDrawingRef.current) return
     isDrawingRef.current = false
     lastPointerRef.current = null
@@ -673,7 +891,7 @@ export function CompareEditor({
       lassoPointsRef.current = []
       lassoRectRef.current = null
       if (pts.length >= 3 && rect && rect.width > 0 && rect.height > 0) {
-        runCircleRemoveDetection(pts, rect)
+        runCircleRemoveDetection(pts, rect, zoomRef.current)
       } else {
         setLassoPreview(null)
         setCirclePhase('idle')
@@ -879,9 +1097,9 @@ export function CompareEditor({
           </button>
         </div>
 
-        <div className="flex items-center gap-2 text-xs tabular-nums text-[var(--text-muted)]">
+        <div className="flex flex-wrap items-center gap-2 text-xs tabular-nums text-[var(--text-muted)]">
           {naturalWidth > 0 && naturalHeight > 0 && (
-            <span className={mode !== 'compare' ? 'hidden sm:inline' : 'inline'}>
+            <span className={mode !== 'compare' ? 'hidden md:inline' : 'hidden sm:inline'}>
               {naturalWidth} × {naturalHeight} px
               {secondsText ? ` · ${secondsText}` : ''}
               {engineLabel ? ` · ${engineLabel}` : ''}
@@ -893,8 +1111,65 @@ export function CompareEditor({
             </span>
           )}
 
+          {/* Compact Zoom & Pan controls (available in all modes) */}
+          <div
+            role="group"
+            aria-label="Zoom and pan controls"
+            className="inline-flex items-center gap-0.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5 shadow-xs select-none"
+          >
+            <button
+              type="button"
+              id="zoom-out-btn"
+              onClick={handleZoomOut}
+              disabled={zoom <= MIN_ZOOM}
+              aria-label="Zoom out"
+              title="Zoom out (-)"
+              className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] disabled:opacity-35"
+            >
+              <ZoomOut className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              id="zoom-reset-btn"
+              onClick={handleResetZoom}
+              disabled={zoom <= MIN_ZOOM}
+              aria-label={`Current zoom ${Math.round(zoom * 100)} percent. Click to fit.`}
+              title="Reset zoom to fit (0)"
+              className="inline-flex h-7 min-w-[3.1rem] items-center justify-center rounded-lg px-1.5 text-[11px] font-semibold tabular-nums text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-subtle)] disabled:opacity-70"
+            >
+              {Math.round(zoom * 100)}%
+            </button>
+            <button
+              type="button"
+              id="zoom-in-btn"
+              onClick={handleZoomIn}
+              disabled={zoom >= MAX_ZOOM}
+              aria-label="Zoom in"
+              title="Zoom in (+ or scroll)"
+              className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] disabled:opacity-35"
+            >
+              <ZoomIn className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              id="zoom-pan-btn"
+              aria-pressed={panToolActive && zoom > 1}
+              onClick={() => setPanToolActive((prev) => !prev)}
+              disabled={zoom <= MIN_ZOOM}
+              aria-label="Pan zoomed image"
+              title="Pan image (or hold Space while dragging)"
+              className={`inline-flex h-7 w-7 items-center justify-center rounded-lg transition-colors disabled:opacity-35 ${
+                panToolActive && zoom > 1
+                  ? 'bg-[var(--accent-soft)] text-[var(--accent)] ring-1 ring-[var(--accent)]/40'
+                  : 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <Hand className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </div>
+
           {(mode === 'brush' || mode === 'circle') && (
-            <div className="ml-1 inline-flex items-center gap-0.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5 shadow-xs">
+            <div className="inline-flex items-center gap-0.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5 shadow-xs">
               <button
                 type="button"
                 id="brush-undo-btn"
@@ -972,63 +1247,144 @@ export function CompareEditor({
               mode === 'circle' && circlePhase === 'working'
                 ? 'border-transparent'
                 : 'border-[var(--border-subtle)] shadow-[0_1px_3px_rgb(0_0_0/0.06),0_16px_40px_rgb(0_0_0/0.09)]'
-            } ${isTransparent ? 'checkerboard' : ''} ${
-              mode === 'circle'
-                ? circlePhase === 'working'
-                  ? 'cursor-progress touch-none'
-                  : 'cursor-none touch-none'
-                : mode === 'brush'
-                  ? brushShape === 'lasso'
-                    ? 'cursor-crosshair touch-none'
+            } ${
+              zoom > 1 && (panToolActive || isSpaceDown || isPanning)
+                ? isPanning
+                  ? 'cursor-grabbing touch-none'
+                  : 'cursor-grab touch-none'
+                : mode === 'circle'
+                  ? circlePhase === 'working'
+                    ? 'cursor-progress touch-none'
                     : 'cursor-none touch-none'
-                  : ''
+                  : mode === 'brush'
+                    ? brushShape === 'lasso'
+                      ? 'cursor-crosshair touch-none'
+                      : 'cursor-none touch-none'
+                    : ''
             }`}
-            style={backdropStyle}
           >
-            {/* Ghost original guide in Circle / Brush modes so missing areas stay visible */}
-            {(mode === 'brush' || mode === 'circle') && showGuide && (
-              <img
-                src={originalUrl}
-                alt=""
+            {/* Transformed Zoom/Pan content layer */}
+            <div
+              className={`absolute inset-0 origin-top-left ${
+                isTransparent ? 'checkerboard' : ''
+              }`}
+              style={{
+                ...backdropStyle,
+                transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
+                willChange: zoom > 1 ? 'transform' : undefined,
+              }}
+            >
+              {/* Ghost original guide in Circle / Brush modes so missing areas stay visible */}
+              {(mode === 'brush' || mode === 'circle') && showGuide && (
+                <img
+                  src={originalUrl}
+                  alt=""
+                  aria-hidden="true"
+                  draggable={false}
+                  className={`pointer-events-none absolute inset-0 h-full w-full object-cover ${
+                    mode === 'circle' ? 'opacity-22' : 'opacity-30'
+                  }`}
+                />
+              )}
+
+              {/* Live masked cutout canvas (updates at 60fps during edits) */}
+              <canvas
+                ref={previewCanvasRef}
+                id="cutout-result-canvas"
+                role="img"
+                aria-label="Image with background removed"
+                className="pointer-events-none absolute inset-0 h-full w-full"
+              />
+
+              {/* Smart-detected blue-violet diagonal striped removal overlay */}
+              <canvas
+                ref={selectionOverlayRef}
                 aria-hidden="true"
-                draggable={false}
-                className={`pointer-events-none absolute inset-0 h-full w-full object-cover ${
-                  mode === 'circle' ? 'opacity-22' : 'opacity-30'
+                className={`pointer-events-none absolute inset-0 h-full w-full transition-opacity duration-200 ${
+                  hasSelectionOverlay ? 'opacity-100' : 'opacity-0'
                 }`}
               />
-            )}
 
-            {/* Live masked cutout canvas (updates at 60fps during edits) */}
-            <canvas
-              ref={previewCanvasRef}
-              id="cutout-result-canvas"
-              role="img"
-              aria-label="Image with background removed"
-              className="pointer-events-none absolute inset-0 h-full w-full"
-            />
+              {/* Before layer shown only in Compare mode */}
+              {mode === 'compare' && (
+                <img
+                  id="original-source-image"
+                  src={originalUrl}
+                  alt="Original image"
+                  draggable={false}
+                  className="pointer-events-none absolute inset-0 h-full w-full object-cover"
+                  style={{ clipPath: `inset(0 ${100 - splitPos}% 0 0)` }}
+                />
+              )}
 
-            {/* Smart-detected blue-violet diagonal striped removal overlay */}
-            <canvas
-              ref={selectionOverlayRef}
-              aria-hidden="true"
-              className={`pointer-events-none absolute inset-0 h-full w-full transition-opacity duration-200 ${
-                hasSelectionOverlay ? 'opacity-100' : 'opacity-0'
-              }`}
-            />
+              {/* Thick blue-violet diagonal-striped ribbon stroke while circling */}
+              {mode === 'circle' && lassoPreview && lassoPreview.points.length >= 2 && (
+                <svg
+                  aria-hidden="true"
+                  viewBox={`0 0 ${lassoPreview.width} ${lassoPreview.height}`}
+                  className="pointer-events-none absolute inset-0 h-full w-full"
+                >
+                  <defs>
+                    <pattern
+                      id={stripePatternId}
+                      width={18 / zoom}
+                      height={18 / zoom}
+                      patternUnits="userSpaceOnUse"
+                      patternTransform="rotate(45)"
+                    >
+                      <rect width={18 / zoom} height={18 / zoom} fill="rgba(79, 114, 248, 0.56)" />
+                      <rect width={7 / zoom} height={18 / zoom} fill="rgba(165, 206, 255, 0.72)" />
+                    </pattern>
+                  </defs>
+                  <polygon
+                    points={lassoPointsAttr}
+                    fill="rgba(99, 102, 241, 0.14)"
+                    stroke="none"
+                  />
+                  <polyline
+                    points={lassoPointsAttr}
+                    fill="none"
+                    stroke={`url(#${stripePatternId})`}
+                    strokeWidth={circleBrushSize / zoom}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+              )}
 
-            {/* Before layer shown only in Compare mode */}
-            {mode === 'compare' && (
-              <img
-                id="original-source-image"
-                src={originalUrl}
-                alt="Original image"
-                draggable={false}
-                className="pointer-events-none absolute inset-0 h-full w-full object-cover"
-                style={{ clipPath: `inset(0 ${100 - splitPos}% 0 0)` }}
-              />
-            )}
+              {/* Live Lasso Polygon Preview Overlay (Restore / Erase mode) */}
+              {mode === 'brush' && lassoPreview && lassoPreview.points.length >= 2 && (
+                <svg
+                  aria-hidden="true"
+                  viewBox={`0 0 ${lassoPreview.width} ${lassoPreview.height}`}
+                  className="pointer-events-none absolute inset-0 h-full w-full"
+                >
+                  <polygon
+                    points={lassoPointsAttr}
+                    fill={
+                      brushAction === 'restore'
+                        ? 'rgba(20, 184, 166, 0.2)'
+                        : 'rgba(244, 63, 94, 0.22)'
+                    }
+                    stroke={brushAction === 'restore' ? '#2dd4bf' : '#fb7185'}
+                    strokeWidth={2 / zoom}
+                    strokeDasharray={`${6 / zoom} ${4 / zoom}`}
+                    strokeLinejoin="round"
+                  />
+                </svg>
+              )}
 
-            {/* Corner labels in Compare mode */}
+              {/* Vertical divider line clipped inside stage rounded corners */}
+              {mode === 'compare' && (
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-y-0 w-px bg-white shadow-[0_0_0_1px_rgb(0_0_0/0.18)]"
+                  style={{ left: `${splitPos}%`, transform: 'translateX(-50%)', width: `${1 / zoom}px` }}
+                />
+              )}
+            </div>
+
+            {/* Corner labels in Compare mode (un-zoomed UI layer) */}
             {mode === 'compare' && (
               <>
                 <span
@@ -1068,100 +1424,61 @@ export function CompareEditor({
                 aria-hidden="true"
                 className="pointer-events-none absolute top-3 left-3 rounded-full bg-zinc-900/72 px-2.5 py-1 text-[11px] font-medium text-white shadow-sm backdrop-blur-sm"
               >
-                Circle area to remove roughly
+                {zoom > 1 && (panToolActive || isSpaceDown)
+                  ? 'Drag to pan · Release to draw'
+                  : 'Circle area to remove roughly'}
               </span>
             )}
 
-            {/* Thick blue-violet diagonal-striped ribbon stroke while circling */}
-            {mode === 'circle' && lassoPreview && lassoPreview.points.length >= 2 && (
-              <svg
+            {/* Live zoom badge when zoomed in */}
+            {zoom > 1 && (
+              <span
                 aria-hidden="true"
-                viewBox={`0 0 ${lassoPreview.width} ${lassoPreview.height}`}
-                className="pointer-events-none absolute inset-0 h-full w-full"
+                className="pointer-events-none absolute top-3 right-3 rounded-full bg-zinc-900/72 px-2 py-0.5 text-[11px] font-semibold tabular-nums text-white backdrop-blur-sm"
               >
-                <defs>
-                  <pattern
-                    id={stripePatternId}
-                    width="18"
-                    height="18"
-                    patternUnits="userSpaceOnUse"
-                    patternTransform="rotate(45)"
-                  >
-                    <rect width="18" height="18" fill="rgba(79, 114, 248, 0.56)" />
-                    <rect width="7" height="18" fill="rgba(165, 206, 255, 0.72)" />
-                  </pattern>
-                </defs>
-                <polygon
-                  points={lassoPointsAttr}
-                  fill="rgba(99, 102, 241, 0.14)"
-                  stroke="none"
-                />
-                <polyline
-                  points={lassoPointsAttr}
-                  fill="none"
-                  stroke={`url(#${stripePatternId})`}
-                  strokeWidth={circleBrushSize}
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                />
-              </svg>
+                {Math.round(zoom * 100)}%
+              </span>
             )}
 
-            {/* Live Lasso Polygon Preview Overlay (Restore / Erase mode) */}
-            {mode === 'brush' && lassoPreview && lassoPreview.points.length >= 2 && (
-              <svg
-                aria-hidden="true"
-                viewBox={`0 0 ${lassoPreview.width} ${lassoPreview.height}`}
-                className="pointer-events-none absolute inset-0 h-full w-full"
-              >
-                <polygon
-                  points={lassoPointsAttr}
-                  fill={
+            {/* Live circular brush cursor preview in Circle to Remove mode (screen-space accurate) */}
+            {mode === 'circle' &&
+              circlePhase !== 'working' &&
+              !(zoom > 1 && (panToolActive || isSpaceDown || isPanning)) &&
+              cursorPos.visible && (
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute rounded-full border-2 border-indigo-300 bg-indigo-400/20 shadow-[0_0_0_1px_rgb(0_0_0/0.32)]"
+                  style={{
+                    width: circleBrushSize,
+                    height: circleBrushSize,
+                    left: cursorPos.x,
+                    top: cursorPos.y,
+                    transform: 'translate(-50%, -50%)',
+                  }}
+                />
+              )}
+
+            {/* Live circular brush cursor preview (exact radius * 2 diameter in screen px) */}
+            {mode === 'brush' &&
+              brushShape === 'brush' &&
+              !(zoom > 1 && (panToolActive || isSpaceDown || isPanning)) &&
+              cursorPos.visible && (
+                <div
+                  aria-hidden="true"
+                  className={`pointer-events-none absolute rounded-full border-2 shadow-[0_0_0_1px_rgb(0_0_0/0.35)] ${
                     brushAction === 'restore'
-                      ? 'rgba(20, 184, 166, 0.2)'
-                      : 'rgba(244, 63, 94, 0.22)'
-                  }
-                  stroke={brushAction === 'restore' ? '#2dd4bf' : '#fb7185'}
-                  strokeWidth={2}
-                  strokeDasharray="6 4"
-                  strokeLinejoin="round"
+                      ? 'border-teal-300 bg-teal-400/15'
+                      : 'border-rose-300 bg-rose-400/15'
+                  }`}
+                  style={{
+                    width: brushRadius * 2,
+                    height: brushRadius * 2,
+                    left: cursorPos.x,
+                    top: cursorPos.y,
+                    transform: 'translate(-50%, -50%)',
+                  }}
                 />
-              </svg>
-            )}
-
-            {/* Live circular brush cursor preview in Circle to Remove mode */}
-            {mode === 'circle' && circlePhase !== 'working' && cursorPos.visible && (
-              <div
-                aria-hidden="true"
-                className="pointer-events-none absolute rounded-full border-2 border-indigo-300 bg-indigo-400/20 shadow-[0_0_0_1px_rgb(0_0_0/0.32)]"
-                style={{
-                  width: circleBrushSize,
-                  height: circleBrushSize,
-                  left: cursorPos.x,
-                  top: cursorPos.y,
-                  transform: 'translate(-50%, -50%)',
-                }}
-              />
-            )}
-
-            {/* Live circular brush cursor preview (exact radius * 2 diameter) */}
-            {mode === 'brush' && brushShape === 'brush' && cursorPos.visible && (
-              <div
-                aria-hidden="true"
-                className={`pointer-events-none absolute rounded-full border-2 shadow-[0_0_0_1px_rgb(0_0_0/0.35)] ${
-                  brushAction === 'restore'
-                    ? 'border-teal-300 bg-teal-400/15'
-                    : 'border-rose-300 bg-rose-400/15'
-                }`}
-                style={{
-                  width: brushRadius * 2,
-                  height: brushRadius * 2,
-                  left: cursorPos.x,
-                  top: cursorPos.y,
-                  transform: 'translate(-50%, -50%)',
-                }}
-              />
-            )}
+              )}
 
             {/* Floating "Working on your selection..." pill with Cancel button */}
             {mode === 'circle' && circlePhase === 'working' && (
@@ -1216,24 +1533,15 @@ export function CompareEditor({
                 </button>
               </div>
             )}
-
-            {/* Vertical divider line clipped inside stage rounded corners */}
-            {mode === 'compare' && (
-              <div
-                aria-hidden="true"
-                className="pointer-events-none absolute inset-y-0 w-px bg-white shadow-[0_0_0_1px_rgb(0_0_0/0.18)]"
-                style={{ left: `${splitPos}%`, transform: 'translateX(-50%)' }}
-              />
-            )}
           </div>
 
           {/* Unclipped circular drag handle rendered OUTSIDE overflow-hidden */}
-          {mode === 'compare' && (
+          {mode === 'compare' && !(zoom > 1 && (panToolActive || isSpaceDown)) && (
             <>
               <div
                 aria-hidden="true"
                 className="compare-handle pointer-events-none absolute top-1/2 z-20 flex h-10 w-10 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[0_4px_14px_rgb(0_0_0/0.26)]"
-                style={{ left: `${splitPos}%` }}
+                style={{ left: zoom > 1 ? `clamp(0px, calc(${pan.x}px + ${splitPos * zoom}%), 100%)` : `${splitPos}%` }}
               >
                 <MoveHorizontal className="h-4 w-4 stroke-[2]" />
               </div>
@@ -1663,16 +1971,16 @@ export function CompareEditor({
 
       <p className="text-center text-xs text-[var(--text-muted)]">
         {mode === 'circle'
-          ? '1. Circle the area to remove roughly · 2. Clearcut detects the object to keep and removes the rest · [ / ] for size · Ctrl+Z to undo.'
+          ? 'Circle the area to remove roughly · Scroll or +/- to zoom · Space or Hand to pan · [ / ] for size · Ctrl+Z to undo.'
           : mode === 'brush'
             ? brushShape === 'lasso'
               ? edgeDetect
-                ? 'Draw a rough loop around an area (e.g. trees behind the dog) — Edges On keeps contrasting parts safe.'
-                : 'Draw any closed loop to fill everything inside · Toggle Edges On for smart color detection · Ctrl+Z to undo.'
-              : 'Drag to paint · Use [ or ] for Radius · Toggle Edges Off for manual strokes · Ctrl+Z to undo.'
+                ? 'Draw a rough loop around an area · Scroll or +/- to zoom · Space or Hand to pan · Ctrl+Z to undo.'
+                : 'Draw any closed loop to fill inside · Scroll or +/- to zoom · Space or Hand to pan · Ctrl+Z to undo.'
+              : 'Drag to paint · Scroll or +/- to zoom · Space or Hand to pan · [ / ] for Radius · Ctrl+Z to undo.'
             : isTransparent
-              ? 'Drag slider to compare, or use Circle to Remove / Restore & Erase. Exports lossless PNG.'
-              : `Drag slider to compare, or use Circle to Remove / Restore & Erase. Exports PNG on ${background.hex}.`}
+              ? 'Drag slider to compare · Scroll or +/- to zoom · Use Circle to Remove or Restore / Erase to clean edges.'
+              : `Drag slider to compare · Scroll or +/- to zoom · Exports PNG on ${background.hex}.`}
       </p>
     </section>
   )
