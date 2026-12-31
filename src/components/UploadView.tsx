@@ -67,16 +67,19 @@ export function UploadView({
       {errorMessage && (
         <div
           role="alert"
-          className="mb-5 flex w-full items-start justify-between gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-900"
+          className="mb-5 flex w-full items-start justify-between gap-3 rounded-xl border border-[var(--error-border)] bg-[var(--error-bg)] px-4 py-3 text-sm text-[var(--error-text)]"
         >
           <div className="flex items-start gap-2.5">
-            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600" aria-hidden="true" />
+            <AlertCircle
+              className="mt-0.5 h-4 w-4 shrink-0 text-[var(--error-icon)]"
+              aria-hidden="true"
+            />
             <p>{errorMessage}</p>
           </div>
           <button
             type="button"
             onClick={onDismissError}
-            className="shrink-0 rounded px-2 py-0.5 text-xs font-medium text-red-700 hover:bg-red-100"
+            className="shrink-0 rounded px-2 py-0.5 text-xs font-medium text-[var(--error-text)] hover:opacity-80"
           >
             Dismiss
           </button>
@@ -109,7 +112,7 @@ export function UploadView({
         <div
           className={`mb-5 flex h-14 w-14 items-center justify-center rounded-2xl transition-colors ${
             isDragging
-              ? 'bg-[var(--accent)] text-white'
+              ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
               : 'bg-[var(--bg-subtle)] text-[var(--text-primary)]'
           }`}
           aria-hidden="true"
@@ -129,7 +132,7 @@ export function UploadView({
             type="button"
             id="choose-image-btn"
             onClick={() => inputRef.current?.click()}
-            className="inline-flex items-center gap-2 rounded-xl bg-[var(--accent)] px-5 py-2.5 text-sm font-medium text-white shadow-xs transition-colors hover:bg-[var(--accent-hover)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]"
+            className="inline-flex items-center gap-2 rounded-xl bg-[var(--accent)] px-5 py-2.5 text-sm font-semibold text-[var(--accent-ink)] shadow-xs transition-colors hover:bg-[var(--accent-hover)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]"
           >
             Choose image
           </button>

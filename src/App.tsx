@@ -4,10 +4,16 @@ import { Header } from './components/Header'
 import { ProcessingView } from './components/ProcessingView'
 import { UploadView } from './components/UploadView'
 import type {
+  InferenceEngine,
   ProcessingStage,
   SampleImage,
   WorkerResponse,
 } from './types/worker'
+import {
+  createEditableMaskCanvas,
+  loadImageElement,
+  prepareInferenceBlob,
+} from './utils/maskCanvas'
 
 const ALLOWED_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp'])
 const ALLOWED_EXT_RE = /\.(png|jpe?g|webp)$/i
@@ -18,14 +24,15 @@ export function App() {
   const workerRef = useRef<Worker | null>(null)
   const jobIdRef = useRef(0)
   const activeBlobRef = useRef<Blob | null>(null)
+  const activeOriginalImgRef = useRef<HTMLImageElement | null>(null)
 
   const [phase, setPhase] = useState<AppPhase>('upload')
   const [originalUrl, setOriginalUrl] = useState<string | null>(null)
-  const [resultUrl, setResultUrl] = useState<string | null>(null)
-  const [resultBlob, setResultBlob] = useState<Blob | null>(null)
+  const [originalImg, setOriginalImg] = useState<HTMLImageElement | null>(null)
+  const [maskCanvas, setMaskCanvas] = useState<HTMLCanvasElement | null>(null)
   const [filename, setFilename] = useState('image.png')
-  const [dimensions, setDimensions] = useState({ width: 0, height: 0 })
   const [durationMs, setDurationMs] = useState<number | null>(null)
+  const [engine, setEngine] = useState<InferenceEngine | null>(null)
 
   const [stage, setStage] = useState<ProcessingStage>('downloading')
   const [percent, setPercent] = useState<number | null>(null)
@@ -33,33 +40,21 @@ export function App() {
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
   const [announcement, setAnnouncement] = useState('')
 
-  // Clean up object URLs whenever replaced or unmounted
   const originalUrlRef = useRef<string | null>(null)
-  const resultUrlRef = useRef<string | null>(null)
 
   useEffect(() => {
     originalUrlRef.current = originalUrl
   }, [originalUrl])
 
   useEffect(() => {
-    resultUrlRef.current = resultUrl
-  }, [resultUrl])
+    activeOriginalImgRef.current = originalImg
+  }, [originalImg])
 
   const announce = useCallback((message: string) => {
     setAnnouncement('')
     window.requestAnimationFrame(() => {
       setAnnouncement(message)
     })
-  }, [])
-
-  const measureImage = useCallback(async (url: string) => {
-    const img = new Image()
-    await new Promise<void>((resolve, reject) => {
-      img.onload = () => resolve()
-      img.onerror = () => reject(new Error('Image dimensions could not be read.'))
-      img.src = url
-    })
-    return { width: img.naturalWidth, height: img.naturalHeight }
   }, [])
 
   const createWorker = useCallback(() => {
@@ -76,19 +71,34 @@ export function App() {
         setStage(msg.stage)
         setPercent(msg.percent)
         setDetail(msg.detail)
+        if (msg.engine) setEngine(msg.engine)
         return
       }
 
       if (msg.type === 'result') {
-        if (resultUrlRef.current) URL.revokeObjectURL(resultUrlRef.current)
-        const nextResultUrl = URL.createObjectURL(msg.blob)
-        setResultBlob(msg.blob)
-        setResultUrl(nextResultUrl)
-        setDurationMs(msg.durationMs)
-        setPercent(100)
-        setPhase('done')
-        setErrorMessage(null)
-        announce('Background removed. Ready to compare and download.')
+        const currentImg = activeOriginalImgRef.current
+        if (!currentImg) return
+        void (async () => {
+          try {
+            const nextMaskCanvas = await createEditableMaskCanvas(
+              msg.maskBlob,
+              currentImg.naturalWidth,
+              currentImg.naturalHeight,
+            )
+            if (msg.id !== jobIdRef.current) return
+            setMaskCanvas(nextMaskCanvas)
+            setDurationMs(msg.durationMs)
+            setEngine(msg.engine)
+            setPercent(100)
+            setPhase('done')
+            setErrorMessage(null)
+            announce('Background removed. Use Compare or Restore / Erase to refine edges.')
+          } catch {
+            if (msg.id !== jobIdRef.current) return
+            setErrorMessage('Could not apply the cutout mask. Please try again.')
+            announce('Error: could not apply cutout mask.')
+          }
+        })()
         return
       }
 
@@ -123,6 +133,20 @@ export function App() {
     }
   }, [])
 
+  // Silently preload the AI model while idle on the upload screen so the first
+  // cutout starts much faster (skipped if the user enabled Data Saver).
+  useEffect(() => {
+    const conn = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection
+    if (conn?.saveData) return
+
+    const timer = window.setTimeout(() => {
+      const worker = getWorker()
+      worker.postMessage({ type: 'preload' })
+    }, 900)
+
+    return () => window.clearTimeout(timer)
+  }, [getWorker])
+
   // Terminate worker and revoke object URLs on unmount
   useEffect(() => {
     return () => {
@@ -131,20 +155,18 @@ export function App() {
         workerRef.current = null
       }
       if (originalUrlRef.current) URL.revokeObjectURL(originalUrlRef.current)
-      if (resultUrlRef.current) URL.revokeObjectURL(resultUrlRef.current)
     }
   }, [])
 
   const startProcessing = useCallback(
     async (blob: Blob, name: string) => {
       if (originalUrlRef.current) URL.revokeObjectURL(originalUrlRef.current)
-      if (resultUrlRef.current) URL.revokeObjectURL(resultUrlRef.current)
 
       const nextOriginalUrl = URL.createObjectURL(blob)
       activeBlobRef.current = blob
       setOriginalUrl(nextOriginalUrl)
-      setResultUrl(null)
-      setResultBlob(null)
+      setOriginalImg(null)
+      setMaskCanvas(null)
       setFilename(name)
       setDurationMs(null)
       setErrorMessage(null)
@@ -153,9 +175,15 @@ export function App() {
       setDetail('Preparing your image…')
       setPhase('processing')
 
+      let loadedImg: HTMLImageElement
+      let inferenceBlob: Blob
       try {
-        const size = await measureImage(nextOriginalUrl)
-        setDimensions(size)
+        loadedImg = await loadImageElement(nextOriginalUrl)
+        activeOriginalImgRef.current = loadedImg
+        setOriginalImg(loadedImg)
+        // Downscale huge photos (>1024px) to ISNet's native input resolution
+        // for massive speedups with zero loss in AI mask accuracy.
+        inferenceBlob = await prepareInferenceBlob(loadedImg, blob)
       } catch {
         setErrorMessage('Could not read that image. Please choose a valid PNG, JPG, or WebP file.')
         return
@@ -168,10 +196,10 @@ export function App() {
       worker.postMessage({
         type: 'process',
         id: nextJobId,
-        imageBlob: blob,
+        imageBlob: inferenceBlob,
       })
     },
-    [announce, getWorker, measureImage],
+    [announce, getWorker],
   )
 
   const handleFileSelected = useCallback(
@@ -209,12 +237,11 @@ export function App() {
       resetWorker()
     }
     if (originalUrlRef.current) URL.revokeObjectURL(originalUrlRef.current)
-    if (resultUrlRef.current) URL.revokeObjectURL(resultUrlRef.current)
     activeBlobRef.current = null
+    activeOriginalImgRef.current = null
     setOriginalUrl(null)
-    setResultUrl(null)
-    setResultBlob(null)
-    setDimensions({ width: 0, height: 0 })
+    setOriginalImg(null)
+    setMaskCanvas(null)
     setDurationMs(null)
     setErrorMessage(null)
     setPercent(null)
@@ -279,7 +306,7 @@ export function App() {
 
   return (
     <div className="flex min-h-dvh flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)]">
-      <Header showReset={phase !== 'upload'} onReset={handleReset} />
+      <Header showReset={phase !== 'upload'} onReset={handleReset} onAnnounce={announce} />
 
       <main className="flex flex-1 flex-col">
         {phase === 'upload' && (
@@ -305,15 +332,15 @@ export function App() {
           />
         )}
 
-        {phase === 'done' && originalUrl && resultUrl && resultBlob && (
+        {phase === 'done' && originalUrl && originalImg && maskCanvas && (
           <CompareEditor
+            key={originalUrl}
+            originalImg={originalImg}
             originalUrl={originalUrl}
-            resultUrl={resultUrl}
-            resultBlob={resultBlob}
+            initialMaskCanvas={maskCanvas}
             filename={filename}
-            naturalWidth={dimensions.width}
-            naturalHeight={dimensions.height}
             durationMs={durationMs}
+            engine={engine}
             onChangeImage={handleReset}
             onAnnounce={announce}
           />

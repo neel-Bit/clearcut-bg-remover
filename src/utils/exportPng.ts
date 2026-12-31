@@ -1,4 +1,5 @@
 import type { BackgroundPreset } from '../types/worker'
+import { compositeCutoutToCanvas } from './maskCanvas'
 
 export function normalizeHex(raw: string): string | null {
   const cleaned = raw.trim().replace(/^#/, '')
@@ -18,7 +19,10 @@ export function normalizeHex(raw: string): string | null {
 function makeDownloadFilename(originalName: string, background: BackgroundPreset): string {
   const base = originalName.replace(/\.[^/.]+$/, '').trim() || 'image'
   const safeBase = base.replace(/[^\w-]+/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '')
-  const suffix = background.kind === 'transparent' ? 'cutout' : `cutout-${background.hex.slice(1).toLowerCase()}`
+  const suffix =
+    background.kind === 'transparent'
+      ? 'cutout'
+      : `cutout-${background.hex.slice(1).toLowerCase()}`
   return `${safeBase || 'image'}-${suffix}.png`
 }
 
@@ -30,53 +34,33 @@ function triggerDownload(blob: Blob, filename: string): void {
   document.body.appendChild(link)
   link.click()
   link.remove()
-  // Delay revocation slightly so slow browsers finish reading the blob
   window.setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
-export async function downloadResultPng(options: {
-  resultBlob: Blob
-  resultUrl: string
+export async function downloadEditedPng(options: {
+  originalImg: HTMLImageElement
+  maskCanvas: HTMLCanvasElement
   originalName: string
   background: BackgroundPreset
-  naturalWidth: number
-  naturalHeight: number
 }): Promise<string> {
-  const { resultBlob, resultUrl, originalName, background, naturalWidth, naturalHeight } = options
+  const { originalImg, maskCanvas, originalName, background } = options
   const filename = makeDownloadFilename(originalName, background)
 
-  // Preserve the exact lossless PNG returned by @imgly/background-removal
-  if (background.kind === 'transparent') {
-    triggerDownload(resultBlob, filename)
-    return filename
-  }
+  const width = originalImg.naturalWidth
+  const height = originalImg.naturalHeight
+  const exportCanvas = document.createElement('canvas')
+  exportCanvas.width = width
+  exportCanvas.height = height
 
-  // Composite the selected solid background color at full original resolution
-  const img = new Image()
-  img.decoding = 'sync'
-  await new Promise<void>((resolve, reject) => {
-    img.onload = () => resolve()
-    img.onerror = () => reject(new Error('Could not decode cutout image for export.'))
-    img.src = resultUrl
+  compositeCutoutToCanvas({
+    target: exportCanvas,
+    originalImg,
+    maskCanvas,
+    background,
   })
 
-  const width = naturalWidth || img.naturalWidth
-  const height = naturalHeight || img.naturalHeight
-  const canvas = document.createElement('canvas')
-  canvas.width = width
-  canvas.height = height
-
-  const ctx = canvas.getContext('2d')
-  if (!ctx) {
-    throw new Error('Could not create drawing canvas for export.')
-  }
-
-  ctx.fillStyle = background.hex
-  ctx.fillRect(0, 0, width, height)
-  ctx.drawImage(img, 0, 0, width, height)
-
-  const compositedBlob = await new Promise<Blob>((resolve, reject) => {
-    canvas.toBlob(
+  const pngBlob = await new Promise<Blob>((resolve, reject) => {
+    exportCanvas.toBlob(
       (blob) => {
         if (blob) resolve(blob)
         else reject(new Error('Could not encode PNG image.'))
@@ -86,6 +70,6 @@ export async function downloadResultPng(options: {
     )
   })
 
-  triggerDownload(compositedBlob, filename)
+  triggerDownload(pngBlob, filename)
   return filename
 }

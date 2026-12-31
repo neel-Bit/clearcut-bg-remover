@@ -3,10 +3,19 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <script>
+      try {
+        var saved = localStorage.getItem('color-scheme');
+        if (saved === 'light' || saved === 'dark') {
+          document.querySelector('meta[name="color-scheme"]').content = saved;
+        }
+      } catch (e) {}
+    </script>
     <title>Clearcut — Private AI Background Remover</title>
     <meta
       name="description"
-      content="Remove image backgrounds directly in your browser with AI. 100% private, zero uploads, full-resolution PNG export, and interactive before/after comparison."
+      content="Remove image backgrounds directly in your browser with AI. 100% private, zero uploads, Restore & Erase touch-up brush, WebGPU acceleration, full-resolution PNG export, and interactive before/after comparison."
     />
     <link
       rel="icon"

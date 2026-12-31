@@ -1,11 +1,15 @@
-import { removeBackground, type Config } from '@imgly/background-removal'
-import type { WorkerProcessRequest, WorkerResponse } from '../types/worker'
+import { preload, segmentForeground, type Config } from '@imgly/background-removal'
+import type {
+  InferenceEngine,
+  WorkerRequest,
+  WorkerResponse,
+} from '../types/worker'
 
 interface WorkerGlobalLike {
   postMessage(message: WorkerResponse): void
   addEventListener(
     type: 'message',
-    listener: (event: MessageEvent<WorkerProcessRequest>) => void,
+    listener: (event: MessageEvent<WorkerRequest>) => void,
   ): void
   crossOriginIsolated?: boolean
 }
@@ -16,23 +20,24 @@ let activeJobId = 0
 let downloadTracker = new Map<string, { current: number; total: number }>()
 let hasCompletedDownload = false
 let lastEmitTime = 0
+let preferredEngine: InferenceEngine | null = null
+let gpuFailed = false
 
 function post(message: WorkerResponse): void {
   ctx.postMessage(message)
 }
 
-function formatDetailForCompute(key: string): { percent: number; detail: string } {
-  switch (key) {
-    case 'compute:decode':
-      return { percent: 12, detail: 'Reading image pixels…' }
-    case 'compute:inference':
-      return { percent: 38, detail: 'Finding subject edges…' }
-    case 'compute:mask':
-      return { percent: 80, detail: 'Refining transparency mask…' }
-    case 'compute:encode':
-      return { percent: 94, detail: 'Saving full-resolution PNG…' }
-    default:
-      return { percent: 50, detail: 'Removing background…' }
+async function detectWebGpuSupport(): Promise<boolean> {
+  if (gpuFailed) return false
+  try {
+    const nav = navigator as Navigator & {
+      gpu?: { requestAdapter?: () => Promise<unknown | null> }
+    }
+    if (!nav.gpu?.requestAdapter) return false
+    const adapter = await nav.gpu.requestAdapter()
+    return Boolean(adapter)
+  } catch {
+    return false
   }
 }
 
@@ -55,7 +60,6 @@ function handleProgress(key: string, current: number, total: number): void {
 
     const now = performance.now()
     const isComplete = totalBytes > 0 && loadedBytes >= totalBytes
-    // Throttle rapid chunk events to ~20fps so main thread stays silky smooth
     if (!isComplete && now - lastEmitTime < 50) return
     lastEmitTime = now
 
@@ -77,29 +81,27 @@ function handleProgress(key: string, current: number, total: number): void {
           : 'Fetching AI model files…',
       loadedBytes,
       totalBytes,
-      crossOriginIsolated: Boolean(self.crossOriginIsolated),
-    })
-    return
-  }
-
-  if (key.startsWith('compute:')) {
-    hasCompletedDownload = true
-    const mapped = formatDetailForCompute(key)
-    const percent = key === 'compute:encode' && total > 0 && current >= total ? 100 : mapped.percent
-    post({
-      type: 'progress',
-      id: jobId,
-      stage: 'processing',
-      percent,
-      detail: mapped.detail,
-      crossOriginIsolated: Boolean(self.crossOriginIsolated),
+      crossOriginIsolated: Boolean(ctx.crossOriginIsolated),
+      engine: preferredEngine ?? undefined,
     })
   }
 }
 
-// Keep config reference fields stable so @imgly/background-removal memoizes the
-// loaded ONNX session across consecutive images in the same worker.
-const inferenceConfig: Config = {
+// Keep stable config objects so @imgly/background-removal memoizes the loaded
+// ONNX inference session across consecutive images (via JSON.stringify key).
+const gpuConfig: Config = {
+  model: 'isnet_fp16',
+  device: 'gpu',
+  proxyToWorker: false,
+  rescale: true,
+  output: {
+    format: 'image/png',
+    quality: 1,
+  },
+  progress: handleProgress,
+}
+
+const cpuConfig: Config = {
   model: 'isnet_fp16',
   device: 'cpu',
   proxyToWorker: false,
@@ -111,9 +113,70 @@ const inferenceConfig: Config = {
   progress: handleProgress,
 }
 
-ctx.addEventListener('message', async (event: MessageEvent<WorkerProcessRequest>) => {
+async function resolveEngine(): Promise<InferenceEngine> {
+  if (preferredEngine === 'webgpu' && !gpuFailed) return 'webgpu'
+  if (preferredEngine === 'wasm') return 'wasm'
+  const canUseGpu = await detectWebGpuSupport()
+  preferredEngine = canUseGpu ? 'webgpu' : 'wasm'
+  return preferredEngine
+}
+
+async function runSegmentation(
+  imageBlob: Blob,
+): Promise<{ maskBlob: Blob; engine: InferenceEngine }> {
+  const engine = await resolveEngine()
+  const config = engine === 'webgpu' ? gpuConfig : cpuConfig
+
+  try {
+    const maskBlob = await segmentForeground(imageBlob, config)
+    return { maskBlob, engine }
+  } catch (err) {
+    // Gracefully fall back from WebGPU to multi-threaded WASM CPU
+    if (engine === 'webgpu') {
+      gpuFailed = true
+      preferredEngine = 'wasm'
+      const maskBlob = await segmentForeground(imageBlob, cpuConfig)
+      return { maskBlob, engine: 'wasm' }
+    }
+    throw err
+  }
+}
+
+let preloadPromise: Promise<void> | null = null
+
+function startPreload(): Promise<void> {
+  if (preloadPromise) return preloadPromise
+  preloadPromise = (async () => {
+    const engine = await resolveEngine()
+    try {
+      await preload(engine === 'webgpu' ? gpuConfig : cpuConfig)
+      hasCompletedDownload = true
+    } catch {
+      if (engine === 'webgpu') {
+        gpuFailed = true
+        preferredEngine = 'wasm'
+        try {
+          await preload(cpuConfig)
+          hasCompletedDownload = true
+        } catch {
+          // Silent — real errors will surface if the user starts processing offline
+        }
+      }
+    }
+  })()
+  return preloadPromise
+}
+
+ctx.addEventListener('message', async (event: MessageEvent<WorkerRequest>) => {
   const data = event.data
-  if (!data || data.type !== 'process') return
+  if (!data) return
+
+  if (data.type === 'preload') {
+    await startPreload()
+    return
+  }
+
+  if (data.type !== 'process') return
 
   const jobId = data.id
   activeJobId = jobId
@@ -121,28 +184,66 @@ ctx.addEventListener('message', async (event: MessageEvent<WorkerProcessRequest>
   lastEmitTime = 0
 
   const startTime = performance.now()
+  const engine = await resolveEngine()
 
   post({
     type: 'progress',
     id: jobId,
     stage: hasCompletedDownload ? 'processing' : 'downloading',
-    percent: hasCompletedDownload ? 8 : null,
+    percent: hasCompletedDownload ? 15 : null,
     detail: hasCompletedDownload
-      ? 'Preparing your image…'
+      ? engine === 'webgpu'
+        ? 'Preparing image for GPU…'
+        : 'Preparing your image…'
       : 'Connecting to AI model cache…',
-    crossOriginIsolated: Boolean(self.crossOriginIsolated),
+    crossOriginIsolated: Boolean(ctx.crossOriginIsolated),
+    engine,
   })
 
   try {
-    const resultBlob = await removeBackground(data.imageBlob, inferenceConfig)
+    // If a silent background preload is still running, wait for it so we
+    // reuse its cached session instead of duplicating model downloads.
+    if (preloadPromise && !hasCompletedDownload) {
+      await preloadPromise
+    }
+
     if (activeJobId !== jobId) return
+
+    post({
+      type: 'progress',
+      id: jobId,
+      stage: 'processing',
+      percent: 42,
+      detail:
+        engine === 'webgpu'
+          ? 'Finding subject edges with WebGPU…'
+          : 'Finding subject edges…',
+      crossOriginIsolated: Boolean(ctx.crossOriginIsolated),
+      engine,
+    })
+
+    const { maskBlob, engine: usedEngine } = await runSegmentation(data.imageBlob)
+    if (activeJobId !== jobId) return
+
+    post({
+      type: 'progress',
+      id: jobId,
+      stage: 'processing',
+      percent: 92,
+      detail: 'Finalizing full-resolution cutout…',
+      crossOriginIsolated: Boolean(ctx.crossOriginIsolated),
+      engine: usedEngine,
+    })
+
+    hasCompletedDownload = true
 
     post({
       type: 'result',
       id: jobId,
-      blob: resultBlob,
+      maskBlob,
       durationMs: Math.round(performance.now() - startTime),
-      crossOriginIsolated: Boolean(self.crossOriginIsolated),
+      crossOriginIsolated: Boolean(ctx.crossOriginIsolated),
+      engine: usedEngine,
     })
   } catch (err) {
     if (activeJobId !== jobId) return

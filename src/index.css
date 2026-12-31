@@ -1,21 +1,71 @@
 @import "tailwindcss";
 
 :root {
-  --bg-canvas: #f7f6f3;
-  --bg-surface: #ffffff;
-  --bg-subtle: #efede8;
-  --text-primary: #18181b;
-  --text-secondary: #52525b;
-  --text-muted: #71717a;
-  --border-subtle: #e4e2dc;
-  --border-strong: #d1cec6;
-  --accent: #0f766e;
-  --accent-hover: #0d625b;
-  --accent-soft: #e6f4f2;
-  --checker-a: #e8e6e1;
-  --checker-b: #ffffff;
+  color-scheme: light dark;
 
-  color-scheme: light;
+  --bg-canvas-light: #f7f6f3;
+  --bg-canvas-dark: #111214;
+  --bg-surface-light: #ffffff;
+  --bg-surface-dark: #1a1c20;
+  --bg-subtle-light: #efede8;
+  --bg-subtle-dark: #25282e;
+  --text-primary-light: #18181b;
+  --text-primary-dark: #f4f4f5;
+  --text-secondary-light: #52525b;
+  --text-secondary-dark: #a1a1aa;
+  --text-muted-light: #71717a;
+  --text-muted-dark: #8e9099;
+  --border-subtle-light: #e4e2dc;
+  --border-subtle-dark: #2a2d34;
+  --border-strong-light: #d1cec6;
+  --border-strong-dark: #3b3f48;
+  --accent-light: #0f766e;
+  --accent-dark: #14b8a6;
+  --accent-hover-light: #0d625b;
+  --accent-hover-dark: #0d9488;
+  --accent-ink-light: #ffffff;
+  --accent-ink-dark: #042f2e;
+  --accent-soft-light: #e6f4f2;
+  --accent-soft-dark: #13312f;
+  --checker-a-light: #e6e4de;
+  --checker-a-dark: #23262c;
+  --checker-b-light: #ffffff;
+  --checker-b-dark: #2e323a;
+  --error-bg-light: #fef2f2;
+  --error-bg-dark: #2c1416;
+  --error-border-light: #fecaca;
+  --error-border-dark: #7f1d1d;
+  --error-text-light: #7f1d1d;
+  --error-text-dark: #fecaca;
+  --error-icon-light: #dc2626;
+  --error-icon-dark: #f87171;
+  --selection-bg-light: #ccfbf1;
+  --selection-bg-dark: #115e59;
+  --selection-ink-light: #134e4a;
+  --selection-ink-dark: #f0fdfa;
+
+  /* Defaults (light) with prefers-color-scheme fallback */
+  --bg-canvas: var(--bg-canvas-light);
+  --bg-surface: var(--bg-surface-light);
+  --bg-subtle: var(--bg-subtle-light);
+  --text-primary: var(--text-primary-light);
+  --text-secondary: var(--text-secondary-light);
+  --text-muted: var(--text-muted-light);
+  --border-subtle: var(--border-subtle-light);
+  --border-strong: var(--border-strong-light);
+  --accent: var(--accent-light);
+  --accent-hover: var(--accent-hover-light);
+  --accent-ink: var(--accent-ink-light);
+  --accent-soft: var(--accent-soft-light);
+  --checker-a: var(--checker-a-light);
+  --checker-b: var(--checker-b-light);
+  --error-bg: var(--error-bg-light);
+  --error-border: var(--error-border-light);
+  --error-text: var(--error-text-light);
+  --error-icon: var(--error-icon-light);
+  --selection-bg: var(--selection-bg-light);
+  --selection-ink: var(--selection-ink-light);
+
   font-family:
     Inter,
     ui-sans-serif,
@@ -29,6 +79,95 @@
     sans-serif;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+}
+
+/* Reflect meta[name="color-scheme"] override onto :root CSS color-scheme */
+:root:has(> head > meta[name="color-scheme"][content="dark"]) {
+  color-scheme: dark;
+}
+
+:root:has(> head > meta[name="color-scheme"][content="light"]) {
+  color-scheme: light;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg-canvas: var(--bg-canvas-dark);
+    --bg-surface: var(--bg-surface-dark);
+    --bg-subtle: var(--bg-subtle-dark);
+    --text-primary: var(--text-primary-dark);
+    --text-secondary: var(--text-secondary-dark);
+    --text-muted: var(--text-muted-dark);
+    --border-subtle: var(--border-subtle-dark);
+    --border-strong: var(--border-strong-dark);
+    --accent: var(--accent-dark);
+    --accent-hover: var(--accent-hover-dark);
+    --accent-ink: var(--accent-ink-dark);
+    --accent-soft: var(--accent-soft-dark);
+    --checker-a: var(--checker-a-dark);
+    --checker-b: var(--checker-b-dark);
+    --error-bg: var(--error-bg-dark);
+    --error-border: var(--error-border-dark);
+    --error-text: var(--error-text-dark);
+    --error-icon: var(--error-icon-dark);
+    --selection-bg: var(--selection-bg-dark);
+    --selection-ink: var(--selection-ink-dark);
+  }
+}
+
+@supports (color: light-dark(white, black)) {
+  :root {
+    --bg-canvas: light-dark(var(--bg-canvas-light), var(--bg-canvas-dark));
+    --bg-surface: light-dark(var(--bg-surface-light), var(--bg-surface-dark));
+    --bg-subtle: light-dark(var(--bg-subtle-light), var(--bg-subtle-dark));
+    --text-primary: light-dark(var(--text-primary-light), var(--text-primary-dark));
+    --text-secondary: light-dark(var(--text-secondary-light), var(--text-secondary-dark));
+    --text-muted: light-dark(var(--text-muted-light), var(--text-muted-dark));
+    --border-subtle: light-dark(var(--border-subtle-light), var(--border-subtle-dark));
+    --border-strong: light-dark(var(--border-strong-light), var(--border-strong-dark));
+    --accent: light-dark(var(--accent-light), var(--accent-dark));
+    --accent-hover: light-dark(var(--accent-hover-light), var(--accent-hover-dark));
+    --accent-ink: light-dark(var(--accent-ink-light), var(--accent-ink-dark));
+    --accent-soft: light-dark(var(--accent-soft-light), var(--accent-soft-dark));
+    --checker-a: light-dark(var(--checker-a-light), var(--checker-a-dark));
+    --checker-b: light-dark(var(--checker-b-light), var(--checker-b-dark));
+    --error-bg: light-dark(var(--error-bg-light), var(--error-bg-dark));
+    --error-border: light-dark(var(--error-border-light), var(--error-border-dark));
+    --error-text: light-dark(var(--error-text-light), var(--error-text-dark));
+    --error-icon: light-dark(var(--error-icon-light), var(--error-icon-dark));
+    --selection-bg: light-dark(var(--selection-bg-light), var(--selection-bg-dark));
+    --selection-ink: light-dark(var(--selection-ink-light), var(--selection-ink-dark));
+    --scrollbar-track: light-dark(#efede8, #1a1c20);
+    --scrollbar-thumb: light-dark(#b5b1a8, #4b505c);
+    scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+    accent-color: var(--accent);
+  }
+}
+
+/* Theme toggle icon visibility follows rendered color-scheme without JS */
+.theme-toggle .icon-sun {
+  display: none;
+}
+
+.theme-toggle .icon-moon {
+  display: block;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .theme-toggle .icon-sun {
+    display: block;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .theme-toggle .icon-moon {
+    display: none;
+  }
+}
+
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .theme-toggle .icon-sun {
+  display: block;
+}
+
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .theme-toggle .icon-moon {
+  display: none;
 }
 
 @layer base {
@@ -45,12 +184,12 @@
   }
 
   ::selection {
-    background-color: #ccfbf1;
-    color: #134e4a;
+    background-color: var(--selection-bg);
+    color: var(--selection-ink);
   }
 }
 
-/* Transparency checkerboard */
+/* Transparency checkerboard adapts to light/dark mode */
 .checkerboard {
   background-color: var(--checker-b);
   background-image: conic-gradient(
@@ -65,12 +204,12 @@
 .checkerboard-sm {
   background-color: var(--checker-b);
   background-image: conic-gradient(
-    #d4d2cc 90deg,
+    var(--checker-a) 90deg,
     transparent 90deg 180deg,
-    #d4d2cc 180deg 270deg,
+    var(--checker-a) 180deg 270deg,
     transparent 270deg
   );
-  background-size: 10px 10px;
+  background-size: 8px 8px;
 }
 
 /* Styled native <progress> bar per Modern Web Guidance */
@@ -82,7 +221,7 @@ progress.studio-progress {
   border-radius: 999px;
   overflow: clip;
   background: var(--bg-subtle);
-  box-shadow: inset 0 1px 2px rgb(0 0 0 / 0.08);
+  box-shadow: inset 0 1px 2px rgb(0 0 0 / 0.12);
   container-type: inline-size;
   --progress-bar-radius: 999px;
   --progress-bar-fill: var(--accent);
@@ -182,8 +321,56 @@ input[type="range"].compare-range::-moz-range-thumb {
   border: 0;
 }
 
+/* Compact range sliders for Brush Size & Softness */
+input[type="range"].brush-range {
+  appearance: none;
+  background: transparent;
+  inline-size: 5.5rem;
+  block-size: 1.5rem;
+  cursor: pointer;
+}
+
+input[type="range"].brush-range::-webkit-slider-runnable-track {
+  block-size: 0.25rem;
+  border-radius: 999px;
+  background: var(--border-strong);
+}
+
+input[type="range"].brush-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  inline-size: 0.875rem;
+  block-size: 0.875rem;
+  margin-top: -0.3125rem;
+  border-radius: 50%;
+  background: var(--accent);
+  border: 2px solid var(--bg-surface);
+  box-shadow: 0 1px 3px rgb(0 0 0 / 0.28);
+}
+
+input[type="range"].brush-range::-moz-range-track {
+  block-size: 0.25rem;
+  border-radius: 999px;
+  background: var(--border-strong);
+}
+
+input[type="range"].brush-range::-moz-range-thumb {
+  inline-size: 0.875rem;
+  block-size: 0.875rem;
+  border-radius: 50%;
+  background: var(--accent);
+  border: 2px solid var(--bg-surface);
+  box-shadow: 0 1px 3px rgb(0 0 0 / 0.28);
+}
+
+input[type="range"].brush-range:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 999px;
+}
+
 /* Focus ring forwarded onto visual handle when keyboard focuses the native range input */
-.compare-stage:has(input[type="range"].compare-range:focus-visible)
+.compare-stage-outer:has(input[type="range"].compare-range:focus-visible)
   .compare-handle {
   outline: 2px solid var(--accent);
   outline-offset: 3px;

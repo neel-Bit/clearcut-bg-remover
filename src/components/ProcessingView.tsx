@@ -40,13 +40,13 @@ export function ProcessingView({
         </div>
 
         {/* Centered status card overlay */}
-        <div className="absolute inset-0 flex items-center justify-center bg-[var(--bg-canvas)]/55 p-4 backdrop-blur-[2px]">
+        <div className="absolute inset-0 flex items-center justify-center bg-[var(--bg-canvas)]/60 p-4 backdrop-blur-[2px]">
           {isError ? (
             <div
               role="alert"
-              className="w-full max-w-md rounded-2xl border border-red-200 bg-[var(--bg-surface)] p-6 text-center shadow-lg"
+              className="w-full max-w-md rounded-2xl border border-[var(--error-border)] bg-[var(--bg-surface)] p-6 text-center shadow-lg"
             >
-              <div className="mx-auto mb-3.5 flex h-11 w-11 items-center justify-center rounded-full bg-red-50 text-red-600">
+              <div className="mx-auto mb-3.5 flex h-11 w-11 items-center justify-center rounded-full bg-[var(--error-bg)] text-[var(--error-icon)]">
                 <AlertCircle className="h-5 w-5" aria-hidden="true" />
               </div>
               <h2 className="text-lg font-semibold tracking-[-0.015em] text-[var(--text-primary)]">
@@ -59,7 +59,7 @@ export function ProcessingView({
                 <button
                   type="button"
                   onClick={onRetry}
-                  className="rounded-xl bg-[var(--accent)] px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-[var(--accent-hover)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]"
+                  className="rounded-xl bg-[var(--accent)] px-4 py-2 text-sm font-semibold text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]"
                 >
                   Try again
                 </button>
@@ -80,7 +80,7 @@ export function ProcessingView({
                   className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 transition-colors ${
                     isDownloading
                       ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
-                      : 'bg-emerald-50 text-emerald-700'
+                      : 'bg-[var(--accent-soft)] text-[var(--accent)]'
                   }`}
                 >
                   {isDownloading ? (
