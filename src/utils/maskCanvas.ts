@@ -400,3 +400,146 @@ export function compositeCutoutToCanvas(options: {
   ctx.drawImage(maskCanvas, 0, 0, width, height)
   ctx.globalCompositeOperation = 'source-over'
 }
+
+/**
+ * Applies a computed ROI removal mask (0 = keep, 255 = remove) to the working
+ * alpha mask canvas via smooth destination-out compositing.
+ */
+export function applyRemoveMaskROI(options: {
+  maskCanvas: HTMLCanvasElement
+  x: number
+  y: number
+  width: number
+  height: number
+  removeMask: Uint8Array
+}): void {
+  const { maskCanvas, x, y, width, height, removeMask } = options
+  const ctx = maskCanvas.getContext('2d', { willReadFrequently: true })
+  if (!ctx || width <= 0 || height <= 0) return
+
+  const tmp = document.createElement('canvas')
+  tmp.width = width
+  tmp.height = height
+  const tmpCtx = tmp.getContext('2d')
+  if (!tmpCtx) return
+
+  const img = tmpCtx.createImageData(width, height)
+  const d = img.data
+  for (let i = 0; i < removeMask.length; i += 1) {
+    const o = i * 4
+    d[o] = 255
+    d[o + 1] = 255
+    d[o + 2] = 255
+    d[o + 3] = removeMask[i]
+  }
+  tmpCtx.putImageData(img, 0, 0)
+
+  ctx.save()
+  ctx.globalCompositeOperation = 'destination-out'
+  ctx.drawImage(tmp, x, y, width, height)
+  ctx.restore()
+}
+
+/**
+ * Creates a crisp 45° blue-violet diagonal stripe pattern canvas matching the
+ * smart selection highlight look while keeping the underlying photo legible.
+ */
+function buildStripeTileCanvas(): HTMLCanvasElement {
+  const size = 24
+  const tile = document.createElement('canvas')
+  tile.width = size
+  tile.height = size
+  const tctx = tile.getContext('2d')
+  if (!tctx) return tile
+
+  // Soft blue-violet translucent base fill
+  tctx.fillStyle = 'rgba(79, 124, 246, 0.34)'
+  tctx.fillRect(0, 0, size, size)
+
+  // Crisp diagonal stripes
+  tctx.strokeStyle = 'rgba(147, 197, 253, 0.60)'
+  tctx.lineWidth = 7
+  tctx.beginPath()
+  tctx.moveTo(-size, size)
+  tctx.lineTo(size, -size)
+  tctx.moveTo(0, size * 2)
+  tctx.lineTo(size * 2, 0)
+  tctx.moveTo(-size * 0.5, size * 0.5)
+  tctx.lineTo(size * 0.5, -size * 0.5)
+  tctx.stroke()
+
+  return tile
+}
+
+/**
+ * Renders the smart-detected removal area with a translucent blue-violet
+ * diagonal stripe fill and subtle outer edge tint onto the overlay canvas.
+ */
+export function renderStripedMaskOverlay(options: {
+  target: HTMLCanvasElement
+  canvasWidth: number
+  canvasHeight: number
+  x: number
+  y: number
+  width: number
+  height: number
+  removeMask: Uint8Array
+}): void {
+  const { target, canvasWidth, canvasHeight, x, y, width, height, removeMask } = options
+  if (target.width !== canvasWidth || target.height !== canvasHeight) {
+    target.width = canvasWidth
+    target.height = canvasHeight
+  }
+  const ctx = target.getContext('2d')
+  if (!ctx) return
+  ctx.clearRect(0, 0, canvasWidth, canvasHeight)
+
+  // Render ROI alpha shape first
+  const roiCanvas = document.createElement('canvas')
+  roiCanvas.width = width
+  roiCanvas.height = height
+  const roiCtx = roiCanvas.getContext('2d')
+  if (!roiCtx) return
+
+  const maskImg = roiCtx.createImageData(width, height)
+  const md = maskImg.data
+  for (let i = 0; i < removeMask.length; i += 1) {
+    const o = i * 4
+    md[o] = 255
+    md[o + 1] = 255
+    md[o + 2] = 255
+    md[o + 3] = removeMask[i]
+  }
+  roiCtx.putImageData(maskImg, 0, 0)
+
+  // Fill with diagonal blue-violet gradient + stripe pattern clipped to mask
+  const stripeCanvas = document.createElement('canvas')
+  stripeCanvas.width = width
+  stripeCanvas.height = height
+  const sCtx = stripeCanvas.getContext('2d')
+  if (!sCtx) return
+
+  const tile = buildStripeTileCanvas()
+  const pattern = sCtx.createPattern(tile, 'repeat')
+  if (pattern) {
+    sCtx.fillStyle = pattern
+    sCtx.fillRect(0, 0, width, height)
+  } else {
+    sCtx.fillStyle = 'rgba(99, 102, 241, 0.42)'
+    sCtx.fillRect(0, 0, width, height)
+  }
+
+  // Add subtle sky-to-violet gradient wash over the stripes for visual depth
+  const grad = sCtx.createLinearGradient(0, 0, width, height)
+  grad.addColorStop(0, 'rgba(56, 189, 248, 0.24)')
+  grad.addColorStop(0.55, 'rgba(99, 102, 241, 0.16)')
+  grad.addColorStop(1, 'rgba(139, 92, 246, 0.30)')
+  sCtx.fillStyle = grad
+  sCtx.fillRect(0, 0, width, height)
+
+  sCtx.globalCompositeOperation = 'destination-in'
+  sCtx.drawImage(roiCanvas, 0, 0)
+
+  ctx.drawImage(stripeCanvas, x, y, width, height)
+}
+

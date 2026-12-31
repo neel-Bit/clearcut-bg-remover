@@ -9,10 +9,12 @@ import {
 } from 'react'
 import {
   Brush,
+  Check,
   Download,
   Eraser,
   Eye,
   EyeOff,
+  Image as ImageIcon,
   ImagePlus,
   Lasso,
   MoveHorizontal,
@@ -21,14 +23,19 @@ import {
   Sparkles,
   SplitSquareHorizontal,
   Undo2,
+  WandSparkles,
+  X,
 } from 'lucide-react'
 import type { BackgroundPreset, InferenceEngine } from '../types/worker'
+import type { SmartSelectResponse } from '../workers/smartSelect.worker'
 import { downloadEditedPng, normalizeHex } from '../utils/exportPng'
 import {
   applyLassoToMask,
+  applyRemoveMaskROI,
   compositeCutoutToCanvas,
   extractSourceImageData,
   paintMaskStroke,
+  renderStripedMaskOverlay,
   restoreMaskAlpha,
   samplePatchLab,
   snapshotMaskAlpha,
@@ -47,12 +54,15 @@ interface CompareEditorProps {
   onAnnounce: (message: string) => void
 }
 
-type EditorMode = 'compare' | 'brush'
+type EditorMode = 'compare' | 'circle' | 'brush'
 type BrushAction = 'restore' | 'erase'
 type BrushShape = 'brush' | 'lasso'
+type CirclePhase = 'idle' | 'drawing' | 'working'
 
 const DEFAULT_CUSTOM_HEX = '#0F766E'
 const MAX_HISTORY = 14
+const DEFAULT_CIRCLE_BRUSH_SIZE = 42
+const MIN_SELECTION_PREVIEW_MS = 650
 
 export function CompareEditor({
   originalImg,
@@ -70,9 +80,13 @@ export function CompareEditor({
   const brushRadiusId = useId()
   const brushSoftnessId = useId()
   const edgeTolId = useId()
+  const circleBrushId = useId()
+  const circleSensId = useId()
+  const stripePatternId = useId()
 
   const stageRef = useRef<HTMLDivElement | null>(null)
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null)
+  const selectionOverlayRef = useRef<HTMLCanvasElement | null>(null)
   const maskCanvasRef = useRef<HTMLCanvasElement>(initialMaskCanvas)
   const sourceDataRef = useRef<ImageData | null>(null)
   const initialAlphaRef = useRef<Uint8Array | null>(null)
@@ -84,6 +98,10 @@ export function CompareEditor({
   const lassoRectRef = useRef<{ width: number; height: number } | null>(null)
   const isDrawingRef = useRef(false)
   const toolbarRef = useRef<HTMLDivElement | null>(null)
+  const smartWorkerRef = useRef<Worker | null>(null)
+  const smartJobIdRef = useRef(0)
+  const pendingApplyTimerRef = useRef<number | null>(null)
+  const toastTimerRef = useRef<number | null>(null)
 
   const [mode, setMode] = useState<EditorMode>('compare')
   const [brushAction, setBrushAction] = useState<BrushAction>('restore')
@@ -93,6 +111,13 @@ export function CompareEditor({
   const [edgeDetect, setEdgeDetect] = useState(true)
   const [edgeTolerance, setEdgeTolerance] = useState(30) // 8..60
   const [showGuide, setShowGuide] = useState(true)
+
+  // Circle to Remove state (rough circle -> auto-detect kept object -> remove rest)
+  const [circleBrushSize, setCircleBrushSize] = useState(DEFAULT_CIRCLE_BRUSH_SIZE)
+  const [circleSensitivity, setCircleSensitivity] = useState(50) // 0..100
+  const [circlePhase, setCirclePhase] = useState<CirclePhase>('idle')
+  const [hasSelectionOverlay, setHasSelectionOverlay] = useState(false)
+  const [removalToast, setRemovalToast] = useState<string | null>(null)
 
   const [cursorPos, setCursorPos] = useState<{ x: number; y: number; visible: boolean }>({
     x: 0,
@@ -188,21 +213,240 @@ export function CompareEditor({
     onAnnounce('Redid edit')
   }, [onAnnounce, renderPreview, syncHistoryState])
 
+  const clearSelectionOverlay = useCallback(() => {
+    const overlay = selectionOverlayRef.current
+    if (overlay) {
+      const ctx = overlay.getContext('2d')
+      ctx?.clearRect(0, 0, overlay.width, overlay.height)
+    }
+    setHasSelectionOverlay(false)
+  }, [])
+
+  const showRemovalToast = useCallback((message: string) => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current)
+    }
+    setRemovalToast(message)
+    toastTimerRef.current = window.setTimeout(() => {
+      setRemovalToast(null)
+      toastTimerRef.current = null
+    }, 5200)
+  }, [])
+
+  const terminateSmartWorker = useCallback(() => {
+    if (smartWorkerRef.current) {
+      smartWorkerRef.current.terminate()
+      smartWorkerRef.current = null
+    }
+  }, [])
+
+  const cancelCircleRemove = useCallback(() => {
+    smartJobIdRef.current += 1
+    if (pendingApplyTimerRef.current !== null) {
+      window.clearTimeout(pendingApplyTimerRef.current)
+      pendingApplyTimerRef.current = null
+    }
+    terminateSmartWorker()
+    clearSelectionOverlay()
+    setLassoPreview(null)
+    lassoPointsRef.current = []
+    lassoRectRef.current = null
+    setCirclePhase('idle')
+    onAnnounce('Selection canceled. Image unchanged.')
+  }, [clearSelectionOverlay, onAnnounce, terminateSmartWorker])
+
+  // Clean up background worker and timers on unmount
+  useEffect(() => {
+    return () => {
+      smartJobIdRef.current += 1
+      if (pendingApplyTimerRef.current !== null) {
+        window.clearTimeout(pendingApplyTimerRef.current)
+      }
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current)
+      }
+      if (smartWorkerRef.current) {
+        smartWorkerRef.current.terminate()
+        smartWorkerRef.current = null
+      }
+    }
+  }, [])
+
+  const runCircleRemoveDetection = useCallback(
+    (pts: Point[], rect: { width: number; height: number }) => {
+      const source = sourceDataRef.current
+      const maskCanvas = maskCanvasRef.current
+      if (!source || !maskCanvas || pts.length < 3 || rect.width <= 0 || rect.height <= 0) {
+        return
+      }
+
+      const scaleX = maskCanvas.width / rect.width
+      const scaleY = maskCanvas.height / rect.height
+      const scaledPoints = pts.map((p) => ({ x: p.x * scaleX, y: p.y * scaleY }))
+      const strokeWidthCanvas = circleBrushSize * scaleX
+
+      const currentAlpha = snapshotMaskAlpha(maskCanvas)
+      const aiAlpha = initialAlphaRef.current
+        ? new Uint8Array(initialAlphaRef.current)
+        : new Uint8Array(currentAlpha)
+      const rgbaCopy = new Uint8ClampedArray(source.data)
+
+      const jobId = ++smartJobIdRef.current
+      const startedAt = performance.now()
+      setCirclePhase('working')
+      setLassoPreview(null)
+      clearSelectionOverlay()
+      onAnnounce('Working on your selection. Detecting object to keep.')
+
+      if (!smartWorkerRef.current) {
+        smartWorkerRef.current = new Worker(
+          new URL('../workers/smartSelect.worker.ts', import.meta.url),
+          { type: 'module' },
+        )
+      }
+
+      const worker = smartWorkerRef.current
+      const handleMessage = (event: MessageEvent<SmartSelectResponse>) => {
+        const msg = event.data
+        if (!msg || msg.id !== jobId) return
+        worker.removeEventListener('message', handleMessage)
+        worker.removeEventListener('error', handleError)
+
+        if (jobId !== smartJobIdRef.current) return
+
+        if (msg.type === 'error' || !msg.result || msg.result.removedPixelCount === 0) {
+          clearSelectionOverlay()
+          setCirclePhase('idle')
+          onAnnounce(
+            msg.type === 'error'
+              ? 'Could not detect a removable region. Try circling again.'
+              : 'No removable area detected inside that loop.',
+          )
+          return
+        }
+
+        const res = msg.result
+        const overlay = selectionOverlayRef.current
+        if (overlay) {
+          renderStripedMaskOverlay({
+            target: overlay,
+            canvasWidth: maskCanvas.width,
+            canvasHeight: maskCanvas.height,
+            x: res.x,
+            y: res.y,
+            width: res.width,
+            height: res.height,
+            removeMask: res.removeMask,
+          })
+          setHasSelectionOverlay(true)
+        }
+
+        const elapsed = performance.now() - startedAt
+        const holdMs = Math.max(280, MIN_SELECTION_PREVIEW_MS - elapsed)
+        pendingApplyTimerRef.current = window.setTimeout(() => {
+          pendingApplyTimerRef.current = null
+          if (jobId !== smartJobIdRef.current) return
+          pushUndoSnapshot()
+          applyRemoveMaskROI({
+            maskCanvas: maskCanvasRef.current,
+            x: res.x,
+            y: res.y,
+            width: res.width,
+            height: res.height,
+            removeMask: res.removeMask,
+          })
+          renderPreview()
+          clearSelectionOverlay()
+          setCirclePhase('idle')
+          setHasEdits(true)
+          const label =
+            res.keptInsideLoopCount > 80
+              ? 'Removed selection · Kept object safe'
+              : 'Removed selected area'
+          showRemovalToast(label)
+          onAnnounce(`${label}. Press Ctrl+Z to undo.`)
+        }, holdMs)
+      }
+
+      const handleError = (event: ErrorEvent) => {
+        event.preventDefault()
+        worker.removeEventListener('message', handleMessage)
+        worker.removeEventListener('error', handleError)
+        if (jobId !== smartJobIdRef.current) return
+        terminateSmartWorker()
+        clearSelectionOverlay()
+        setCirclePhase('idle')
+        onAnnounce('Selection engine stopped unexpectedly. Please try again.')
+      }
+
+      worker.addEventListener('message', handleMessage)
+      worker.addEventListener('error', handleError)
+
+      worker.postMessage(
+        {
+          type: 'circle-remove',
+          id: jobId,
+          input: {
+            rgba: rgbaCopy,
+            width: source.width,
+            height: source.height,
+            currentAlpha,
+            aiAlpha,
+            points: scaledPoints,
+            strokeWidth: strokeWidthCanvas,
+            sensitivity: circleSensitivity,
+          },
+        },
+        [rgbaCopy.buffer, currentAlpha.buffer, aiAlpha.buffer],
+      )
+    },
+    [
+      circleBrushSize,
+      circleSensitivity,
+      clearSelectionOverlay,
+      onAnnounce,
+      pushUndoSnapshot,
+      renderPreview,
+      showRemovalToast,
+      terminateSmartWorker,
+    ],
+  )
+
   const handleResetMask = useCallback(() => {
     if (!initialAlphaRef.current) return
+    if (circlePhase === 'working') cancelCircleRemove()
     pushUndoSnapshot()
     restoreMaskAlpha(maskCanvasRef.current, initialAlphaRef.current)
     renderPreview()
     setHasEdits(false)
+    setRemovalToast(null)
     onAnnounce('Reset mask back to original AI cutout')
-  }, [onAnnounce, pushUndoSnapshot, renderPreview])
+  }, [cancelCircleRemove, circlePhase, onAnnounce, pushUndoSnapshot, renderPreview])
 
-  // Keyboard shortcuts when Brush/Lasso mode is active (Undo/Redo + [ ] radius)
+  const handleRestoreFullPhoto = useCallback(() => {
+    if (circlePhase === 'working') cancelCircleRemove()
+    const maskCanvas = maskCanvasRef.current
+    const fullAlpha = new Uint8Array(maskCanvas.width * maskCanvas.height)
+    fullAlpha.fill(255)
+    pushUndoSnapshot()
+    restoreMaskAlpha(maskCanvas, fullAlpha)
+    renderPreview()
+    setHasEdits(true)
+    onAnnounce('Restored full original photo. Circle any area to remove it.')
+  }, [cancelCircleRemove, circlePhase, onAnnounce, pushUndoSnapshot, renderPreview])
+
+  // Keyboard shortcuts when Circle or Brush/Lasso mode is active (Undo/Redo + [ ] size + Esc cancel)
   useEffect(() => {
-    if (mode !== 'brush') return
+    if (mode !== 'brush' && mode !== 'circle') return
     const onKeyDown = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return
+
+      if (event.key === 'Escape' && circlePhase === 'working') {
+        event.preventDefault()
+        cancelCircleRemove()
+        return
+      }
 
       const mod = event.metaKey || event.ctrlKey
       if (mod && event.key.toLowerCase() === 'z' && !event.shiftKey) {
@@ -216,15 +460,23 @@ export function CompareEditor({
         handleRedo()
       } else if (event.key === '[') {
         event.preventDefault()
-        setBrushRadius((r) => Math.max(4, r - 4))
+        if (mode === 'circle') {
+          setCircleBrushSize((s) => Math.max(16, s - 6))
+        } else {
+          setBrushRadius((r) => Math.max(4, r - 4))
+        }
       } else if (event.key === ']') {
         event.preventDefault()
-        setBrushRadius((r) => Math.min(120, r + 4))
+        if (mode === 'circle') {
+          setCircleBrushSize((s) => Math.min(96, s + 6))
+        } else {
+          setBrushRadius((r) => Math.min(120, r + 4))
+        }
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [handleRedo, handleUndo, mode])
+  }, [cancelCircleRemove, circlePhase, handleRedo, handleUndo, mode])
 
   // Roving tabindex fallback for browsers without native focusgroup support
   useEffect(() => {
@@ -299,7 +551,8 @@ export function CompareEditor({
   }
 
   function handlePointerDown(event: ReactPointerEvent<HTMLDivElement>) {
-    if (mode !== 'brush' || event.button !== 0) return
+    if ((mode !== 'brush' && mode !== 'circle') || event.button !== 0) return
+    if (mode === 'circle' && circlePhase === 'working') return
     const coords = getCanvasCoords(event)
     const ctx = maskCanvasRef.current.getContext('2d', { willReadFrequently: true })
     if (!coords || !ctx) return
@@ -307,6 +560,20 @@ export function CompareEditor({
     event.currentTarget.setPointerCapture(event.pointerId)
     isDrawingRef.current = true
     setCursorPos({ x: coords.displayX, y: coords.displayY, visible: true })
+
+    if (mode === 'circle') {
+      setRemovalToast(null)
+      setCirclePhase('drawing')
+      const startPt: Point = { x: coords.displayX, y: coords.displayY }
+      lassoPointsRef.current = [startPt]
+      lassoRectRef.current = { width: coords.rectWidth, height: coords.rectHeight }
+      setLassoPreview({
+        points: [startPt],
+        width: coords.rectWidth,
+        height: coords.rectHeight,
+      })
+      return
+    }
 
     if (brushShape === 'lasso') {
       const startPt: Point = { x: coords.displayX, y: coords.displayY }
@@ -347,7 +614,7 @@ export function CompareEditor({
   }
 
   function handlePointerMove(event: ReactPointerEvent<HTMLDivElement>) {
-    if (mode !== 'brush') return
+    if (mode !== 'brush' && mode !== 'circle') return
     const coords = getCanvasCoords(event)
     if (!coords) return
 
@@ -355,10 +622,11 @@ export function CompareEditor({
 
     if (!isDrawingRef.current) return
 
-    if (brushShape === 'lasso') {
+    if (mode === 'circle' || brushShape === 'lasso') {
       const pts = lassoPointsRef.current
       const last = pts[pts.length - 1]
-      if (!last || Math.hypot(coords.displayX - last.x, coords.displayY - last.y) >= 4) {
+      const minStep = mode === 'circle' ? 3 : 4
+      if (!last || Math.hypot(coords.displayX - last.x, coords.displayY - last.y) >= minStep) {
         const nextPt = { x: coords.displayX, y: coords.displayY }
         pts.push(nextPt)
         lassoRectRef.current = { width: coords.rectWidth, height: coords.rectHeight }
@@ -398,6 +666,20 @@ export function CompareEditor({
     isDrawingRef.current = false
     lastPointerRef.current = null
     strokeSeedRef.current = null
+
+    if (mode === 'circle') {
+      const pts = lassoPointsRef.current
+      const rect = lassoRectRef.current
+      lassoPointsRef.current = []
+      lassoRectRef.current = null
+      if (pts.length >= 3 && rect && rect.width > 0 && rect.height > 0) {
+        runCircleRemoveDetection(pts, rect)
+      } else {
+        setLassoPreview(null)
+        setCirclePhase('idle')
+      }
+      return
+    }
 
     if (brushShape === 'lasso') {
       const pts = lassoPointsRef.current
@@ -536,7 +818,7 @@ export function CompareEditor({
 
   return (
     <section className="fade-up mx-auto flex w-full max-w-5xl flex-1 flex-col items-center justify-center gap-2.5 px-5 py-3.5 sm:px-8 sm:py-4">
-      {/* Row 1: Mode Switcher + History (Brush mode) or Metadata (Compare mode) */}
+      {/* Row 1: Mode Switcher + History (Circle / Brush modes) or Metadata (Compare mode) */}
       <div className="flex w-full max-w-[960px] flex-wrap items-center justify-between gap-2">
         <div
           role="group"
@@ -547,7 +829,10 @@ export function CompareEditor({
             type="button"
             id="mode-compare-btn"
             aria-pressed={mode === 'compare'}
-            onClick={() => setMode('compare')}
+            onClick={() => {
+              if (circlePhase === 'working') cancelCircleRemove()
+              setMode('compare')
+            }}
             className={`inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${
               mode === 'compare'
                 ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
@@ -559,9 +844,27 @@ export function CompareEditor({
           </button>
           <button
             type="button"
+            id="mode-circle-btn"
+            aria-pressed={mode === 'circle'}
+            onClick={() => {
+              setMode('circle')
+              onAnnounce('Circle to Remove active. Roughly circle any area to remove while keeping the object.')
+            }}
+            className={`inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${
+              mode === 'circle'
+                ? 'bg-indigo-600 text-white'
+                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            <WandSparkles className="h-3.5 w-3.5" aria-hidden="true" />
+            Circle to Remove
+          </button>
+          <button
+            type="button"
             id="mode-brush-btn"
             aria-pressed={mode === 'brush'}
             onClick={() => {
+              if (circlePhase === 'working') cancelCircleRemove()
               setMode('brush')
               onAnnounce('Touch-up mode active. Use Brush or Lasso to restore or erase.')
             }}
@@ -578,7 +881,7 @@ export function CompareEditor({
 
         <div className="flex items-center gap-2 text-xs tabular-nums text-[var(--text-muted)]">
           {naturalWidth > 0 && naturalHeight > 0 && (
-            <span className={mode === 'brush' ? 'hidden sm:inline' : 'inline'}>
+            <span className={mode !== 'compare' ? 'hidden sm:inline' : 'inline'}>
               {naturalWidth} × {naturalHeight} px
               {secondsText ? ` · ${secondsText}` : ''}
               {engineLabel ? ` · ${engineLabel}` : ''}
@@ -590,13 +893,13 @@ export function CompareEditor({
             </span>
           )}
 
-          {mode === 'brush' && (
+          {(mode === 'brush' || mode === 'circle') && (
             <div className="ml-1 inline-flex items-center gap-0.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5 shadow-xs">
               <button
                 type="button"
                 id="brush-undo-btn"
                 onClick={handleUndo}
-                disabled={!canUndo}
+                disabled={!canUndo || circlePhase === 'working'}
                 aria-label="Undo edit"
                 title="Undo (Ctrl+Z)"
                 className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] disabled:opacity-35"
@@ -607,20 +910,34 @@ export function CompareEditor({
                 type="button"
                 id="brush-redo-btn"
                 onClick={handleRedo}
-                disabled={!canRedo}
+                disabled={!canRedo || circlePhase === 'working'}
                 aria-label="Redo edit"
                 title="Redo (Ctrl+Y)"
                 className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] disabled:opacity-35"
               >
                 <Redo2 className="h-3.5 w-3.5" aria-hidden="true" />
               </button>
+              {mode === 'circle' && (
+                <button
+                  type="button"
+                  id="circle-restore-full-btn"
+                  onClick={handleRestoreFullPhoto}
+                  disabled={circlePhase === 'working'}
+                  aria-label="Restore full original photo"
+                  title="Restore full original photo to start circling from scratch"
+                  className="inline-flex h-7 items-center gap-1 rounded-lg px-2 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] disabled:opacity-35"
+                >
+                  <ImageIcon className="h-3 w-3" aria-hidden="true" />
+                  <span className="hidden md:inline">Full photo</span>
+                </button>
+              )}
               <button
                 type="button"
                 id="brush-reset-btn"
                 onClick={handleResetMask}
-                disabled={!hasEdits}
+                disabled={!hasEdits || circlePhase === 'working'}
                 aria-label="Reset edits to AI cutout"
-                title="Reset all brush & lasso edits"
+                title="Reset all edits back to AI cutout"
                 className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] disabled:opacity-35"
               >
                 <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
@@ -633,10 +950,14 @@ export function CompareEditor({
       {/* Main Interactive Stage (Outer wrapper keeps slider handle unclipped!) */}
       <div className="flex w-full justify-center">
         <div
-          className="compare-stage-outer relative"
+          className={`compare-stage-outer relative rounded-[19px] ${
+            mode === 'circle' && circlePhase === 'working'
+              ? 'selection-glow-frame'
+              : 'p-[3px]'
+          }`}
           style={{
             aspectRatio,
-            width: `min(100%, 860px, calc(${mode === 'brush' ? '50vh' : '58vh'} * ${ratio.toFixed(4)}))`,
+            width: `min(100%, 860px, calc(${mode !== 'compare' ? '50vh' : '58vh'} * ${ratio.toFixed(4)}))`,
           }}
         >
           <div
@@ -647,25 +968,33 @@ export function CompareEditor({
             onPointerUp={handlePointerUp}
             onPointerCancel={handlePointerUp}
             onPointerLeave={handlePointerLeave}
-            className={`relative h-full w-full overflow-hidden rounded-2xl border border-[var(--border-subtle)] shadow-[0_1px_3px_rgb(0_0_0/0.06),0_16px_40px_rgb(0_0_0/0.09)] select-none ${
-              isTransparent ? 'checkerboard' : ''
-            } ${
-              mode === 'brush'
-                ? brushShape === 'lasso'
-                  ? 'cursor-crosshair touch-none'
+            className={`relative h-full w-full overflow-hidden rounded-2xl border select-none ${
+              mode === 'circle' && circlePhase === 'working'
+                ? 'border-transparent'
+                : 'border-[var(--border-subtle)] shadow-[0_1px_3px_rgb(0_0_0/0.06),0_16px_40px_rgb(0_0_0/0.09)]'
+            } ${isTransparent ? 'checkerboard' : ''} ${
+              mode === 'circle'
+                ? circlePhase === 'working'
+                  ? 'cursor-progress touch-none'
                   : 'cursor-none touch-none'
-                : ''
+                : mode === 'brush'
+                  ? brushShape === 'lasso'
+                    ? 'cursor-crosshair touch-none'
+                    : 'cursor-none touch-none'
+                  : ''
             }`}
             style={backdropStyle}
           >
-            {/* Ghost original guide in Brush/Lasso mode so missing areas are visible */}
-            {mode === 'brush' && showGuide && (
+            {/* Ghost original guide in Circle / Brush modes so missing areas stay visible */}
+            {(mode === 'brush' || mode === 'circle') && showGuide && (
               <img
                 src={originalUrl}
                 alt=""
                 aria-hidden="true"
                 draggable={false}
-                className="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-30"
+                className={`pointer-events-none absolute inset-0 h-full w-full object-cover ${
+                  mode === 'circle' ? 'opacity-35' : 'opacity-30'
+                }`}
               />
             )}
 
@@ -676,6 +1005,15 @@ export function CompareEditor({
               role="img"
               aria-label="Image with background removed"
               className="pointer-events-none absolute inset-0 h-full w-full"
+            />
+
+            {/* Smart-detected blue-violet diagonal striped removal overlay */}
+            <canvas
+              ref={selectionOverlayRef}
+              aria-hidden="true"
+              className={`pointer-events-none absolute inset-0 h-full w-full transition-opacity duration-200 ${
+                hasSelectionOverlay ? 'opacity-100' : 'opacity-0'
+              }`}
             />
 
             {/* Before layer shown only in Compare mode */}
@@ -724,7 +1062,52 @@ export function CompareEditor({
               </span>
             )}
 
-            {/* Live Lasso Polygon Preview Overlay */}
+            {/* Subtle top hint badge in Circle to Remove mode */}
+            {mode === 'circle' && circlePhase === 'idle' && (
+              <span
+                aria-hidden="true"
+                className="pointer-events-none absolute top-3 left-3 rounded-full bg-zinc-900/72 px-2.5 py-1 text-[11px] font-medium text-white shadow-sm backdrop-blur-sm"
+              >
+                Circle area to remove roughly
+              </span>
+            )}
+
+            {/* Thick blue-violet diagonal-striped ribbon stroke while circling */}
+            {mode === 'circle' && lassoPreview && lassoPreview.points.length >= 2 && (
+              <svg
+                aria-hidden="true"
+                viewBox={`0 0 ${lassoPreview.width} ${lassoPreview.height}`}
+                className="pointer-events-none absolute inset-0 h-full w-full"
+              >
+                <defs>
+                  <pattern
+                    id={stripePatternId}
+                    width="18"
+                    height="18"
+                    patternUnits="userSpaceOnUse"
+                    patternTransform="rotate(45)"
+                  >
+                    <rect width="18" height="18" fill="rgba(79, 114, 248, 0.56)" />
+                    <rect width="7" height="18" fill="rgba(165, 206, 255, 0.72)" />
+                  </pattern>
+                </defs>
+                <polygon
+                  points={lassoPointsAttr}
+                  fill="rgba(99, 102, 241, 0.14)"
+                  stroke="none"
+                />
+                <polyline
+                  points={lassoPointsAttr}
+                  fill="none"
+                  stroke={`url(#${stripePatternId})`}
+                  strokeWidth={circleBrushSize}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            )}
+
+            {/* Live Lasso Polygon Preview Overlay (Restore / Erase mode) */}
             {mode === 'brush' && lassoPreview && lassoPreview.points.length >= 2 && (
               <svg
                 aria-hidden="true"
@@ -746,6 +1129,21 @@ export function CompareEditor({
               </svg>
             )}
 
+            {/* Live circular brush cursor preview in Circle to Remove mode */}
+            {mode === 'circle' && circlePhase !== 'working' && cursorPos.visible && (
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute rounded-full border-2 border-indigo-300 bg-indigo-400/20 shadow-[0_0_0_1px_rgb(0_0_0/0.32)]"
+                style={{
+                  width: circleBrushSize,
+                  height: circleBrushSize,
+                  left: cursorPos.x,
+                  top: cursorPos.y,
+                  transform: 'translate(-50%, -50%)',
+                }}
+              />
+            )}
+
             {/* Live circular brush cursor preview (exact radius * 2 diameter) */}
             {mode === 'brush' && brushShape === 'brush' && cursorPos.visible && (
               <div
@@ -763,6 +1161,60 @@ export function CompareEditor({
                   transform: 'translate(-50%, -50%)',
                 }}
               />
+            )}
+
+            {/* Floating "Working on your selection..." pill with Cancel button */}
+            {mode === 'circle' && circlePhase === 'working' && (
+              <div
+                role="status"
+                aria-live="polite"
+                className="absolute inset-x-4 bottom-4 z-30 mx-auto flex max-w-md items-center justify-between gap-3 rounded-xl border border-white/12 bg-zinc-900/90 px-4 py-2.5 text-sm text-zinc-100 shadow-2xl backdrop-blur-md"
+              >
+                <span className="flex items-center gap-2.5 truncate font-medium">
+                  <span
+                    aria-hidden="true"
+                    className="selection-pulse-dot h-2.5 w-2.5 shrink-0 rounded-full bg-gradient-to-tr from-sky-400 to-purple-400"
+                  />
+                  Working on your selection…
+                </span>
+                <button
+                  type="button"
+                  id="circle-cancel-btn"
+                  onClick={cancelCircleRemove}
+                  className="shrink-0 rounded-lg bg-zinc-700/90 px-3.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-zinc-600 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-400"
+                >
+                  Cancel
+                </button>
+              </div>
+            )}
+
+            {/* Confirmation toast with instant Undo after removal */}
+            {mode === 'circle' && circlePhase === 'idle' && removalToast && (
+              <div
+                role="status"
+                className="fade-up absolute inset-x-4 bottom-4 z-30 mx-auto flex w-fit max-w-md items-center gap-2.5 rounded-xl border border-white/12 bg-zinc-900/88 px-3.5 py-2 text-xs font-medium text-zinc-100 shadow-xl backdrop-blur-md"
+              >
+                <Check className="h-3.5 w-3.5 shrink-0 text-emerald-400" aria-hidden="true" />
+                <span>{removalToast}</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    handleUndo()
+                    setRemovalToast(null)
+                  }}
+                  className="ml-1 rounded-md bg-white/14 px-2 py-0.5 text-[11px] font-semibold text-white transition-colors hover:bg-white/24"
+                >
+                  Undo
+                </button>
+                <button
+                  type="button"
+                  aria-label="Dismiss message"
+                  onClick={() => setRemovalToast(null)}
+                  className="rounded p-0.5 text-zinc-400 transition-colors hover:text-white"
+                >
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </div>
             )}
 
             {/* Vertical divider line clipped inside stage rounded corners */}
@@ -804,6 +1256,88 @@ export function CompareEditor({
           )}
         </div>
       </div>
+
+      {/* Row 2 (Circle to Remove Tool Strip) */}
+      {mode === 'circle' && (
+        <div
+          role="group"
+          aria-label="Circle to remove controls"
+          className="flex w-full max-w-[960px] flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-2.5 shadow-xs select-none"
+        >
+          <div className="flex items-center gap-2 text-xs font-medium text-[var(--text-primary)]">
+            <span className="inline-flex h-6 w-6 items-center justify-center rounded-lg bg-indigo-500/12 text-indigo-600 dark:text-indigo-400">
+              <WandSparkles className="h-3.5 w-3.5" aria-hidden="true" />
+            </span>
+            Remove objects
+            <span className="hidden text-[11px] font-normal text-[var(--text-muted)] sm:inline">
+              · keeps the subject safe
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3.5 sm:flex-nowrap">
+            <label
+              htmlFor={circleBrushId}
+              className="inline-flex shrink-0 items-center gap-2 text-[11px] font-medium text-[var(--text-muted)]"
+            >
+              Brush size
+              <input
+                id={circleBrushId}
+                type="range"
+                min={16}
+                max={96}
+                step={1}
+                value={circleBrushSize}
+                onChange={(e) => setCircleBrushSize(Number(e.target.value))}
+                className="brush-range !w-24"
+              />
+              <span className="w-6 text-right tabular-nums text-[var(--text-primary)]">
+                {circleBrushSize}
+              </span>
+            </label>
+
+            <label
+              htmlFor={circleSensId}
+              className="inline-flex shrink-0 items-center gap-2 text-[11px] font-medium text-[var(--text-muted)]"
+              title="Lower protects the object more strictly; higher removes more aggressively near edges"
+            >
+              Edge snap
+              <input
+                id={circleSensId}
+                type="range"
+                min={0}
+                max={100}
+                step={5}
+                value={circleSensitivity}
+                onChange={(e) => setCircleSensitivity(Number(e.target.value))}
+                className="brush-range !w-20"
+              />
+              <span className="w-7 text-right tabular-nums text-[var(--text-primary)]">
+                {circleSensitivity}%
+              </span>
+            </label>
+
+            <button
+              type="button"
+              id="circle-guide-btn"
+              aria-pressed={showGuide}
+              onClick={() => setShowGuide((g) => !g)}
+              className={`inline-flex h-7.5 shrink-0 items-center gap-1 rounded-lg px-2 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${
+                showGuide
+                  ? 'bg-[var(--bg-subtle)] text-[var(--text-primary)]'
+                  : 'text-[var(--text-muted)] hover:bg-[var(--bg-subtle)]'
+              }`}
+              title="Show faint original photo behind erased areas"
+            >
+              {showGuide ? (
+                <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+              ) : (
+                <EyeOff className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+              Guide
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Row 2 (Brush / Lasso Tool Strip — shown only in Restore / Erase mode) */}
       {mode === 'brush' && (
@@ -1128,15 +1662,17 @@ export function CompareEditor({
       </div>
 
       <p className="text-center text-xs text-[var(--text-muted)]">
-        {mode === 'brush'
-          ? brushShape === 'lasso'
-            ? edgeDetect
-              ? 'Draw a rough loop around an area (e.g. trees behind the dog) — Edges On keeps contrasting parts safe.'
-              : 'Draw any closed loop to fill everything inside · Toggle Edges On for smart color detection · Ctrl+Z to undo.'
-            : 'Drag to paint · Use [ or ] for Radius · Toggle Edges Off for manual strokes · Ctrl+Z to undo.'
-          : isTransparent
-            ? 'Drag slider to compare, or switch to Restore / Erase for Brush, Lasso, and smart Edges. Exports lossless PNG.'
-            : `Drag slider to compare, or switch to Restore / Erase for Brush, Lasso, and smart Edges. Exports PNG on ${background.hex}.`}
+        {mode === 'circle'
+          ? '1. Circle the area to remove roughly · 2. Clearcut detects the object to keep and removes the rest · [ / ] for size · Ctrl+Z to undo.'
+          : mode === 'brush'
+            ? brushShape === 'lasso'
+              ? edgeDetect
+                ? 'Draw a rough loop around an area (e.g. trees behind the dog) — Edges On keeps contrasting parts safe.'
+                : 'Draw any closed loop to fill everything inside · Toggle Edges On for smart color detection · Ctrl+Z to undo.'
+              : 'Drag to paint · Use [ or ] for Radius · Toggle Edges Off for manual strokes · Ctrl+Z to undo.'
+            : isTransparent
+              ? 'Drag slider to compare, or use Circle to Remove / Restore & Erase. Exports lossless PNG.'
+              : `Drag slider to compare, or use Circle to Remove / Restore & Erase. Exports PNG on ${background.hex}.`}
       </p>
     </section>
   )

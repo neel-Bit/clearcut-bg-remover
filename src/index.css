@@ -433,3 +433,58 @@ input[type="color"].swatch-color-input::-moz-color-swatch {
     outline-offset: 1px;
   }
 }
+
+/* Animated blue-violet gradient border during Circle to Remove detection */
+@property --selection-angle {
+  syntax: "<angle>";
+  initial-value: 0deg;
+  inherits: false;
+}
+
+.selection-glow-frame {
+  position: relative;
+  border-radius: 1rem;
+  padding: 3px;
+  background: linear-gradient(135deg, #38bdf8, #3b82f6, #6366f1, #a855f7, #38bdf8);
+  background: conic-gradient(
+    from var(--selection-angle),
+    #38bdf8,
+    #3b82f6,
+    #6366f1,
+    #a855f7,
+    #818cf8,
+    #38bdf8
+  );
+  box-shadow:
+    0 0 0 1px rgb(99 102 241 / 0.25),
+    0 0 24px rgb(99 102 241 / 0.30);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .selection-glow-frame {
+    animation: selection-border-spin 3.2s linear infinite;
+  }
+
+  .selection-pulse-dot {
+    animation: selection-dot-pulse 1.2s ease-in-out infinite;
+  }
+}
+
+@keyframes selection-border-spin {
+  to {
+    --selection-angle: 360deg;
+  }
+}
+
+@keyframes selection-dot-pulse {
+  0%,
+  100% {
+    opacity: 0.45;
+    transform: scale(0.85);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.1);
+  }
+}
+
