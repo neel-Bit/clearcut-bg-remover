@@ -14,19 +14,26 @@ import {
   Eye,
   EyeOff,
   ImagePlus,
+  Lasso,
   MoveHorizontal,
   Redo2,
   RotateCcw,
+  Sparkles,
   SplitSquareHorizontal,
   Undo2,
 } from 'lucide-react'
 import type { BackgroundPreset, InferenceEngine } from '../types/worker'
 import { downloadEditedPng, normalizeHex } from '../utils/exportPng'
 import {
+  applyLassoToMask,
   compositeCutoutToCanvas,
+  extractSourceImageData,
   paintMaskStroke,
   restoreMaskAlpha,
+  samplePatchColor,
   snapshotMaskAlpha,
+  type Point,
+  type RGB,
 } from '../utils/maskCanvas'
 
 interface CompareEditorProps {
@@ -41,7 +48,8 @@ interface CompareEditorProps {
 }
 
 type EditorMode = 'compare' | 'brush'
-type BrushTool = 'restore' | 'erase'
+type BrushAction = 'restore' | 'erase'
+type BrushShape = 'brush' | 'lasso'
 
 const DEFAULT_CUSTOM_HEX = '#0F766E'
 const MAX_HISTORY = 14
@@ -59,29 +67,42 @@ export function CompareEditor({
   const sliderId = useId()
   const hexInputId = useId()
   const colorInputId = useId()
-  const brushSizeId = useId()
+  const brushRadiusId = useId()
   const brushSoftnessId = useId()
+  const edgeTolId = useId()
 
   const stageRef = useRef<HTMLDivElement | null>(null)
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null)
   const maskCanvasRef = useRef<HTMLCanvasElement>(initialMaskCanvas)
+  const sourceDataRef = useRef<ImageData | null>(null)
   const initialAlphaRef = useRef<Uint8Array | null>(null)
   const undoStackRef = useRef<Uint8Array[]>([])
   const redoStackRef = useRef<Uint8Array[]>([])
-  const lastPointerRef = useRef<{ x: number; y: number } | null>(null)
+  const lastPointerRef = useRef<Point | null>(null)
+  const strokeSeedRef = useRef<RGB | null>(null)
+  const lassoPointsRef = useRef<Point[]>([])
   const isDrawingRef = useRef(false)
   const toolbarRef = useRef<HTMLDivElement | null>(null)
 
   const [mode, setMode] = useState<EditorMode>('compare')
-  const [brushTool, setBrushTool] = useState<BrushTool>('restore')
-  const [brushSize, setBrushSize] = useState(44) // display px diameter
+  const [brushAction, setBrushAction] = useState<BrushAction>('restore')
+  const [brushShape, setBrushShape] = useState<BrushShape>('brush')
+  const [brushRadius, setBrushRadius] = useState(24) // display px radius (diameter = 2 * radius)
   const [brushSoftness, setBrushSoftness] = useState(35) // 0..100
+  const [edgeDetect, setEdgeDetect] = useState(true)
+  const [edgeTolerance, setEdgeTolerance] = useState(24) // 8..60
   const [showGuide, setShowGuide] = useState(true)
+
   const [cursorPos, setCursorPos] = useState<{ x: number; y: number; visible: boolean }>({
     x: 0,
     y: 0,
     visible: false,
   })
+  const [lassoPreview, setLassoPreview] = useState<{
+    points: Point[]
+    width: number
+    height: number
+  } | null>(null)
 
   const [canUndo, setCanUndo] = useState(false)
   const [canRedo, setCanRedo] = useState(false)
@@ -116,19 +137,33 @@ export function CompareEditor({
     })
   }, [originalImg])
 
-  // Initialize working mask canvas & baseline snapshot whenever mounted for an image
+  // Initialize working mask canvas, source pixels cache & baseline snapshot
   useEffect(() => {
     maskCanvasRef.current = initialMaskCanvas
+    sourceDataRef.current = extractSourceImageData(
+      originalImg,
+      initialMaskCanvas.width,
+      initialMaskCanvas.height,
+    )
     initialAlphaRef.current = snapshotMaskAlpha(initialMaskCanvas)
     undoStackRef.current = []
     redoStackRef.current = []
     renderPreview()
-  }, [initialMaskCanvas, renderPreview])
+  }, [initialMaskCanvas, originalImg, renderPreview])
 
   const syncHistoryState = useCallback(() => {
     setCanUndo(undoStackRef.current.length > 0)
     setCanRedo(redoStackRef.current.length > 0)
   }, [])
+
+  const pushUndoSnapshot = useCallback(() => {
+    undoStackRef.current.push(snapshotMaskAlpha(maskCanvasRef.current))
+    if (undoStackRef.current.length > MAX_HISTORY) {
+      undoStackRef.current.shift()
+    }
+    redoStackRef.current = []
+    syncHistoryState()
+  }, [syncHistoryState])
 
   const handleUndo = useCallback(() => {
     const prev = undoStackRef.current.pop()
@@ -138,7 +173,7 @@ export function CompareEditor({
     renderPreview()
     syncHistoryState()
     setHasEdits(undoStackRef.current.length > 0)
-    onAnnounce('Undid brush stroke')
+    onAnnounce('Undid edit')
   }, [onAnnounce, renderPreview, syncHistoryState])
 
   const handleRedo = useCallback(() => {
@@ -149,24 +184,19 @@ export function CompareEditor({
     renderPreview()
     syncHistoryState()
     setHasEdits(true)
-    onAnnounce('Redid brush stroke')
+    onAnnounce('Redid edit')
   }, [onAnnounce, renderPreview, syncHistoryState])
 
   const handleResetMask = useCallback(() => {
     if (!initialAlphaRef.current) return
-    undoStackRef.current.push(snapshotMaskAlpha(maskCanvasRef.current))
-    if (undoStackRef.current.length > MAX_HISTORY) {
-      undoStackRef.current.shift()
-    }
-    redoStackRef.current = []
+    pushUndoSnapshot()
     restoreMaskAlpha(maskCanvasRef.current, initialAlphaRef.current)
     renderPreview()
-    syncHistoryState()
     setHasEdits(false)
     onAnnounce('Reset mask back to original AI cutout')
-  }, [onAnnounce, renderPreview, syncHistoryState])
+  }, [onAnnounce, pushUndoSnapshot, renderPreview])
 
-  // Keyboard shortcuts when Brush mode is active (Undo/Redo + [ ] size)
+  // Keyboard shortcuts when Brush/Lasso mode is active (Undo/Redo + [ ] radius)
   useEffect(() => {
     if (mode !== 'brush') return
     const onKeyDown = (event: KeyboardEvent) => {
@@ -185,10 +215,10 @@ export function CompareEditor({
         handleRedo()
       } else if (event.key === '[') {
         event.preventDefault()
-        setBrushSize((s) => Math.max(8, s - 8))
+        setBrushRadius((r) => Math.max(4, r - 4))
       } else if (event.key === ']') {
         event.preventDefault()
-        setBrushSize((s) => Math.min(140, s + 8))
+        setBrushRadius((r) => Math.min(120, r + 4))
       }
     }
     window.addEventListener('keydown', onKeyDown)
@@ -252,38 +282,49 @@ export function CompareEditor({
     const maskCanvas = maskCanvasRef.current
     if (!stage || !maskCanvas) return null
     const rect = stage.getBoundingClientRect()
-    const displayX = event.clientX - rect.left
-    const displayY = event.clientY - rect.top
+    const displayX = Math.max(0, Math.min(rect.width, event.clientX - rect.left))
+    const displayY = Math.max(0, Math.min(rect.height, event.clientY - rect.top))
     const scaleX = maskCanvas.width / rect.width
     const scaleY = maskCanvas.height / rect.height
     return {
+      rectWidth: rect.width,
+      rectHeight: rect.height,
       displayX,
       displayY,
       canvasX: displayX * scaleX,
       canvasY: displayY * scaleY,
-      canvasRadius: (brushSize / 2) * scaleX,
+      canvasRadius: brushRadius * scaleX,
     }
   }
 
   function handlePointerDown(event: ReactPointerEvent<HTMLDivElement>) {
     if (mode !== 'brush' || event.button !== 0) return
     const coords = getCanvasCoords(event)
-    const ctx = maskCanvasRef.current.getContext('2d')
+    const ctx = maskCanvasRef.current.getContext('2d', { willReadFrequently: true })
     if (!coords || !ctx) return
 
     event.currentTarget.setPointerCapture(event.pointerId)
-
-    // Save undo snapshot before modifying the mask
-    undoStackRef.current.push(snapshotMaskAlpha(maskCanvasRef.current))
-    if (undoStackRef.current.length > MAX_HISTORY) {
-      undoStackRef.current.shift()
-    }
-    redoStackRef.current = []
-    syncHistoryState()
-
     isDrawingRef.current = true
-    lastPointerRef.current = { x: coords.canvasX, y: coords.canvasY }
     setCursorPos({ x: coords.displayX, y: coords.displayY, visible: true })
+
+    if (brushShape === 'lasso') {
+      const startPt: Point = { x: coords.displayX, y: coords.displayY }
+      lassoPointsRef.current = [startPt]
+      setLassoPreview({
+        points: [startPt],
+        width: coords.rectWidth,
+        height: coords.rectHeight,
+      })
+      return
+    }
+
+    // Freehand Brush mode
+    pushUndoSnapshot()
+    lastPointerRef.current = { x: coords.canvasX, y: coords.canvasY }
+    strokeSeedRef.current =
+      edgeDetect && sourceDataRef.current
+        ? samplePatchColor(sourceDataRef.current, coords.canvasX, coords.canvasY)
+        : null
 
     paintMaskStroke({
       ctx,
@@ -293,7 +334,11 @@ export function CompareEditor({
       toY: coords.canvasY,
       radius: coords.canvasRadius,
       softness: brushSoftness / 100,
-      mode: brushTool,
+      mode: brushAction,
+      edgeDetect,
+      tolerance: edgeTolerance,
+      source: sourceDataRef.current,
+      seed: strokeSeedRef.current,
     })
     renderPreview()
     setHasEdits(true)
@@ -306,8 +351,25 @@ export function CompareEditor({
 
     setCursorPos({ x: coords.displayX, y: coords.displayY, visible: true })
 
-    if (!isDrawingRef.current || !lastPointerRef.current) return
-    const ctx = maskCanvasRef.current.getContext('2d')
+    if (!isDrawingRef.current) return
+
+    if (brushShape === 'lasso') {
+      const pts = lassoPointsRef.current
+      const last = pts[pts.length - 1]
+      if (!last || Math.hypot(coords.displayX - last.x, coords.displayY - last.y) >= 4) {
+        const nextPt = { x: coords.displayX, y: coords.displayY }
+        pts.push(nextPt)
+        setLassoPreview({
+          points: [...pts],
+          width: coords.rectWidth,
+          height: coords.rectHeight,
+        })
+      }
+      return
+    }
+
+    if (!lastPointerRef.current) return
+    const ctx = maskCanvasRef.current.getContext('2d', { willReadFrequently: true })
     if (!ctx) return
 
     paintMaskStroke({
@@ -318,15 +380,59 @@ export function CompareEditor({
       toY: coords.canvasY,
       radius: coords.canvasRadius,
       softness: brushSoftness / 100,
-      mode: brushTool,
+      mode: brushAction,
+      edgeDetect,
+      tolerance: edgeTolerance,
+      source: sourceDataRef.current,
+      seed: strokeSeedRef.current,
     })
     lastPointerRef.current = { x: coords.canvasX, y: coords.canvasY }
     renderPreview()
   }
 
   function handlePointerUp() {
+    if (!isDrawingRef.current) return
     isDrawingRef.current = false
     lastPointerRef.current = null
+    strokeSeedRef.current = null
+
+    if (brushShape === 'lasso') {
+      const pts = lassoPointsRef.current
+      const preview = lassoPreview
+      lassoPointsRef.current = []
+      setLassoPreview(null)
+
+      if (pts.length >= 3 && preview && preview.width > 0 && preview.height > 0) {
+        const maskCanvas = maskCanvasRef.current
+        const scaleX = maskCanvas.width / preview.width
+        const scaleY = maskCanvas.height / preview.height
+        const scaledPoints = pts.map((p) => ({ x: p.x * scaleX, y: p.y * scaleY }))
+
+        pushUndoSnapshot()
+        const changed = applyLassoToMask({
+          maskCanvas,
+          points: scaledPoints,
+          mode: brushAction,
+          softness: brushSoftness / 100,
+          edgeDetect,
+          tolerance: edgeTolerance,
+          source: sourceDataRef.current,
+        })
+        if (changed) {
+          renderPreview()
+          setHasEdits(true)
+          onAnnounce(
+            edgeDetect
+              ? `Smart lasso ${brushAction} applied inside selection`
+              : `Lasso ${brushAction} filled inside selection`,
+          )
+        } else {
+          // No matching region found; drop the no-op snapshot
+          undoStackRef.current.pop()
+          syncHistoryState()
+        }
+      }
+    }
   }
 
   function handlePointerLeave() {
@@ -403,10 +509,31 @@ export function CompareEditor({
   const secondsText = durationMs !== null ? `${(durationMs / 1000).toFixed(1)}s` : null
   const engineLabel = engine === 'webgpu' ? 'WebGPU' : engine === 'wasm' ? 'WASM' : null
 
+  const lassoPointsAttr = lassoPreview
+    ? lassoPreview.points.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ')
+    : ''
+
+  const brushBadgeLabel =
+    brushShape === 'lasso'
+      ? edgeDetect
+        ? brushAction === 'restore'
+          ? 'Circle area to smart-restore'
+          : 'Circle area to smart-erase'
+        : brushAction === 'restore'
+          ? 'Lasso shape to restore'
+          : 'Lasso shape to erase'
+      : edgeDetect
+        ? brushAction === 'restore'
+          ? 'Smart brush: restore'
+          : 'Smart brush: erase'
+        : brushAction === 'restore'
+          ? 'Paint to restore'
+          : 'Paint to erase'
+
   return (
-    <section className="fade-up mx-auto flex w-full max-w-5xl flex-1 flex-col items-center justify-center gap-3.5 px-5 py-4 sm:px-8 sm:py-5">
-      {/* Compact Mode Switcher (Compare vs Touch-Up Brush) */}
-      <div className="flex w-full max-w-[960px] flex-wrap items-center justify-between gap-2 lg:flex-nowrap">
+    <section className="fade-up mx-auto flex w-full max-w-5xl flex-1 flex-col items-center justify-center gap-2.5 px-5 py-3.5 sm:px-8 sm:py-4">
+      {/* Row 1: Mode Switcher + History (Brush mode) or Metadata (Compare mode) */}
+      <div className="flex w-full max-w-[960px] flex-wrap items-center justify-between gap-2">
         <div
           role="group"
           aria-label="Editor mode"
@@ -432,7 +559,7 @@ export function CompareEditor({
             aria-pressed={mode === 'brush'}
             onClick={() => {
               setMode('brush')
-              onAnnounce('Brush mode active. Paint to restore or erase parts of the image.')
+              onAnnounce('Touch-up mode active. Use Brush or Lasso to restore or erase.')
             }}
             className={`inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${
               mode === 'brush'
@@ -445,167 +572,67 @@ export function CompareEditor({
           </button>
         </div>
 
-        {/* Brush Controls Sub-bar (shown only in Brush mode) */}
-        {mode === 'brush' ? (
-          <div
-            role="group"
-            aria-label="Brush tools"
-            className="flex flex-wrap items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 shadow-xs select-none lg:flex-nowrap"
-          >
-            <button
-              type="button"
-              id="brush-restore-btn"
-              aria-pressed={brushTool === 'restore'}
-              onClick={() => setBrushTool('restore')}
-              className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-lg px-2 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${
-                brushTool === 'restore'
-                  ? 'bg-[var(--accent-soft)] text-[var(--accent)] ring-1 ring-[var(--accent)]/40'
-                  : 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'
-              }`}
-              title="Bring back parts the AI accidentally removed"
-            >
-              <Brush className="h-3.5 w-3.5" aria-hidden="true" />
-              Restore
-            </button>
+        <div className="flex items-center gap-2 text-xs tabular-nums text-[var(--text-muted)]">
+          {naturalWidth > 0 && naturalHeight > 0 && (
+            <span className={mode === 'brush' ? 'hidden sm:inline' : 'inline'}>
+              {naturalWidth} × {naturalHeight} px
+              {secondsText ? ` · ${secondsText}` : ''}
+              {engineLabel ? ` · ${engineLabel}` : ''}
+            </span>
+          )}
+          {hasEdits && (
+            <span className="rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent)]">
+              Edited
+            </span>
+          )}
 
-            <button
-              type="button"
-              id="brush-erase-btn"
-              aria-pressed={brushTool === 'erase'}
-              onClick={() => setBrushTool('erase')}
-              className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-lg px-2 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${
-                brushTool === 'erase'
-                  ? 'bg-[var(--error-bg)] text-[var(--error-icon)] ring-1 ring-[var(--error-border)]'
-                  : 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'
-              }`}
-              title="Remove extra background parts the AI left behind"
-            >
-              <Eraser className="h-3.5 w-3.5" aria-hidden="true" />
-              Erase
-            </button>
-
-            <span className="h-4 border-l border-[var(--border-subtle)]" aria-hidden="true" />
-
-            <label
-              htmlFor={brushSizeId}
-              className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-[var(--text-muted)]"
-            >
-              Size
-              <input
-                id={brushSizeId}
-                type="range"
-                min={8}
-                max={140}
-                step={2}
-                value={brushSize}
-                onChange={(e) => setBrushSize(Number(e.target.value))}
-                className="brush-range !w-14"
-              />
-              <span className="w-6 text-right tabular-nums text-[var(--text-secondary)]">
-                {brushSize}
-              </span>
-            </label>
-
-            <label
-              htmlFor={brushSoftnessId}
-              className="hidden shrink-0 items-center gap-1 text-[11px] font-medium text-[var(--text-muted)] xl:inline-flex"
-            >
-              Soft
-              <input
-                id={brushSoftnessId}
-                type="range"
-                min={0}
-                max={100}
-                step={5}
-                value={brushSoftness}
-                onChange={(e) => setBrushSoftness(Number(e.target.value))}
-                className="brush-range !w-12"
-              />
-            </label>
-
-            <span className="h-4 border-l border-[var(--border-subtle)]" aria-hidden="true" />
-
-            <button
-              type="button"
-              id="brush-guide-btn"
-              aria-pressed={showGuide}
-              onClick={() => setShowGuide((g) => !g)}
-              className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-lg px-2 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${
-                showGuide
-                  ? 'bg-[var(--bg-subtle)] text-[var(--text-primary)]'
-                  : 'text-[var(--text-muted)] hover:bg-[var(--bg-subtle)]'
-              }`}
-              title="Show faint original photo behind erased areas so you can see what to restore"
-            >
-              {showGuide ? (
-                <Eye className="h-3.5 w-3.5" aria-hidden="true" />
-              ) : (
-                <EyeOff className="h-3.5 w-3.5" aria-hidden="true" />
-              )}
-              Guide
-            </button>
-
-            <button
-              type="button"
-              id="brush-undo-btn"
-              onClick={handleUndo}
-              disabled={!canUndo}
-              aria-label="Undo brush stroke"
-              title="Undo (Ctrl+Z)"
-              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] disabled:opacity-35"
-            >
-              <Undo2 className="h-3.5 w-3.5" aria-hidden="true" />
-            </button>
-
-            <button
-              type="button"
-              id="brush-redo-btn"
-              onClick={handleRedo}
-              disabled={!canRedo}
-              aria-label="Redo brush stroke"
-              title="Redo (Ctrl+Y)"
-              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] disabled:opacity-35"
-            >
-              <Redo2 className="h-3.5 w-3.5" aria-hidden="true" />
-            </button>
-
-            <button
-              type="button"
-              id="brush-reset-btn"
-              onClick={handleResetMask}
-              disabled={!hasEdits}
-              aria-label="Reset edits to AI cutout"
-              title="Reset brush edits"
-              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] disabled:opacity-35"
-            >
-              <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-            </button>
-          </div>
-        ) : (
-          <div className="flex items-center gap-2 text-xs tabular-nums text-[var(--text-muted)]">
-            {naturalWidth > 0 && naturalHeight > 0 && (
-              <span>
-                {naturalWidth} × {naturalHeight} px
-                {secondsText ? ` · ${secondsText}` : ''}
-                {engineLabel ? ` · ${engineLabel}` : ''}
-              </span>
-            )}
-            {hasEdits && (
-              <span className="rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent)]">
-                Edited
-              </span>
-            )}
-          </div>
-        )}
+          {mode === 'brush' && (
+            <div className="ml-1 inline-flex items-center gap-0.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5 shadow-xs">
+              <button
+                type="button"
+                id="brush-undo-btn"
+                onClick={handleUndo}
+                disabled={!canUndo}
+                aria-label="Undo edit"
+                title="Undo (Ctrl+Z)"
+                className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] disabled:opacity-35"
+              >
+                <Undo2 className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                id="brush-redo-btn"
+                onClick={handleRedo}
+                disabled={!canRedo}
+                aria-label="Redo edit"
+                title="Redo (Ctrl+Y)"
+                className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] disabled:opacity-35"
+              >
+                <Redo2 className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                id="brush-reset-btn"
+                onClick={handleResetMask}
+                disabled={!hasEdits}
+                aria-label="Reset edits to AI cutout"
+                title="Reset all brush & lasso edits"
+                className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] disabled:opacity-35"
+              >
+                <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </div>
+          )}
+        </div>
       </div>
 
-      {/* Main Interactive Stage (Outer wrapper lets slider handle avoid edge clipping!) */}
+      {/* Main Interactive Stage (Outer wrapper keeps slider handle unclipped!) */}
       <div className="flex w-full justify-center">
         <div
           className="compare-stage-outer relative"
           style={{
             aspectRatio,
-            width: `min(100%, 860px, calc(58vh * ${ratio.toFixed(4)}))`,
+            width: `min(100%, 860px, calc(${mode === 'brush' ? '50vh' : '58vh'} * ${ratio.toFixed(4)}))`,
           }}
         >
           <div
@@ -618,10 +645,16 @@ export function CompareEditor({
             onPointerLeave={handlePointerLeave}
             className={`relative h-full w-full overflow-hidden rounded-2xl border border-[var(--border-subtle)] shadow-[0_1px_3px_rgb(0_0_0/0.06),0_16px_40px_rgb(0_0_0/0.09)] select-none ${
               isTransparent ? 'checkerboard' : ''
-            } ${mode === 'brush' ? 'cursor-none touch-none' : ''}`}
+            } ${
+              mode === 'brush'
+                ? brushShape === 'lasso'
+                  ? 'cursor-crosshair touch-none'
+                  : 'cursor-none touch-none'
+                : ''
+            }`}
             style={backdropStyle}
           >
-            {/* Ghost original guide in Brush+Restore mode so missing areas are visible */}
+            {/* Ghost original guide in Brush/Lasso mode so missing areas are visible */}
             {mode === 'brush' && showGuide && (
               <img
                 src={originalUrl}
@@ -632,7 +665,7 @@ export function CompareEditor({
               />
             )}
 
-            {/* Live masked cutout canvas (updates at 60fps during brush strokes) */}
+            {/* Live masked cutout canvas (updates at 60fps during edits) */}
             <canvas
               ref={previewCanvasRef}
               id="cutout-result-canvas"
@@ -675,30 +708,52 @@ export function CompareEditor({
               </>
             )}
 
-            {/* Live Brush Mode indicator badge */}
+            {/* Live mode badge in Touch-Up mode */}
             {mode === 'brush' && (
               <span
                 aria-hidden="true"
                 className={`pointer-events-none absolute top-3 left-3 rounded-full px-2.5 py-1 text-[11px] font-medium text-white shadow-sm backdrop-blur-sm ${
-                  brushTool === 'restore' ? 'bg-teal-700/85' : 'bg-rose-700/85'
+                  brushAction === 'restore' ? 'bg-teal-700/85' : 'bg-rose-700/85'
                 }`}
               >
-                {brushTool === 'restore' ? 'Paint to restore' : 'Paint to erase'}
+                {brushBadgeLabel}
               </span>
             )}
 
-            {/* Live circular brush cursor preview */}
-            {mode === 'brush' && cursorPos.visible && (
+            {/* Live Lasso Polygon Preview Overlay */}
+            {mode === 'brush' && lassoPreview && lassoPreview.points.length >= 2 && (
+              <svg
+                aria-hidden="true"
+                viewBox={`0 0 ${lassoPreview.width} ${lassoPreview.height}`}
+                className="pointer-events-none absolute inset-0 h-full w-full"
+              >
+                <polygon
+                  points={lassoPointsAttr}
+                  fill={
+                    brushAction === 'restore'
+                      ? 'rgba(20, 184, 166, 0.2)'
+                      : 'rgba(244, 63, 94, 0.22)'
+                  }
+                  stroke={brushAction === 'restore' ? '#2dd4bf' : '#fb7185'}
+                  strokeWidth={2}
+                  strokeDasharray="6 4"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            )}
+
+            {/* Live circular brush cursor preview (exact radius * 2 diameter) */}
+            {mode === 'brush' && brushShape === 'brush' && cursorPos.visible && (
               <div
                 aria-hidden="true"
                 className={`pointer-events-none absolute rounded-full border-2 shadow-[0_0_0_1px_rgb(0_0_0/0.35)] ${
-                  brushTool === 'restore'
+                  brushAction === 'restore'
                     ? 'border-teal-300 bg-teal-400/15'
                     : 'border-rose-300 bg-rose-400/15'
                 }`}
                 style={{
-                  width: brushSize,
-                  height: brushSize,
+                  width: brushRadius * 2,
+                  height: brushRadius * 2,
                   left: cursorPos.x,
                   top: cursorPos.y,
                   transform: 'translate(-50%, -50%)',
@@ -746,14 +801,203 @@ export function CompareEditor({
         </div>
       </div>
 
-      {/* Studio Control Toolbar */}
+      {/* Row 2 (Brush / Lasso Tool Strip — shown only in Restore / Erase mode) */}
+      {mode === 'brush' && (
+        <div
+          role="group"
+          aria-label="Touch-up brush and lasso controls"
+          className="flex w-full max-w-[960px] flex-wrap items-center justify-between gap-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 shadow-xs select-none lg:flex-nowrap"
+        >
+          {/* Left group: Action (Restore/Erase) + Shape (Brush/Lasso) + Edge Detection */}
+          <div className="flex flex-wrap items-center gap-1.5 sm:flex-nowrap">
+            <button
+              type="button"
+              id="brush-restore-btn"
+              aria-pressed={brushAction === 'restore'}
+              onClick={() => setBrushAction('restore')}
+              className={`inline-flex h-7.5 shrink-0 items-center gap-1 rounded-lg px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${
+                brushAction === 'restore'
+                  ? 'bg-[var(--accent-soft)] text-[var(--accent)] ring-1 ring-[var(--accent)]/40'
+                  : 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'
+              }`}
+              title="Bring back parts the AI accidentally removed"
+            >
+              <Brush className="h-3.5 w-3.5" aria-hidden="true" />
+              Restore
+            </button>
+
+            <button
+              type="button"
+              id="brush-erase-btn"
+              aria-pressed={brushAction === 'erase'}
+              onClick={() => setBrushAction('erase')}
+              className={`inline-flex h-7.5 shrink-0 items-center gap-1 rounded-lg px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${
+                brushAction === 'erase'
+                  ? 'bg-[var(--error-bg)] text-[var(--error-icon)] ring-1 ring-[var(--error-border)]'
+                  : 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'
+              }`}
+              title="Remove extra background parts the AI left behind"
+            >
+              <Eraser className="h-3.5 w-3.5" aria-hidden="true" />
+              Erase
+            </button>
+
+            <span className="mx-0.5 h-4 border-l border-[var(--border-subtle)]" aria-hidden="true" />
+
+            <button
+              type="button"
+              id="shape-brush-btn"
+              aria-pressed={brushShape === 'brush'}
+              onClick={() => setBrushShape('brush')}
+              className={`inline-flex h-7.5 shrink-0 items-center gap-1 rounded-lg px-2 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${
+                brushShape === 'brush'
+                  ? 'bg-[var(--bg-subtle)] text-[var(--text-primary)] ring-1 ring-[var(--border-strong)]'
+                  : 'text-[var(--text-muted)] hover:bg-[var(--bg-subtle)]'
+              }`}
+              title="Freehand circular brush"
+            >
+              Brush
+            </button>
+
+            <button
+              type="button"
+              id="shape-lasso-btn"
+              aria-pressed={brushShape === 'lasso'}
+              onClick={() => setBrushShape('lasso')}
+              className={`inline-flex h-7.5 shrink-0 items-center gap-1 rounded-lg px-2 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${
+                brushShape === 'lasso'
+                  ? 'bg-[var(--bg-subtle)] text-[var(--text-primary)] ring-1 ring-[var(--border-strong)]'
+                  : 'text-[var(--text-muted)] hover:bg-[var(--bg-subtle)]'
+              }`}
+              title="Draw a closed loop — fills everything inside (or only matching edges when Edges is ON)"
+            >
+              <Lasso className="h-3.5 w-3.5" aria-hidden="true" />
+              Lasso
+            </button>
+
+            <span className="mx-0.5 h-4 border-l border-[var(--border-subtle)]" aria-hidden="true" />
+
+            <button
+              type="button"
+              id="edge-detect-toggle-btn"
+              aria-pressed={edgeDetect}
+              onClick={() => {
+                setEdgeDetect((prev) => {
+                  const next = !prev
+                  onAnnounce(next ? 'Smart edge detection turned on' : 'Smart edge detection turned off')
+                  return next
+                })
+              }}
+              className={`inline-flex h-7.5 shrink-0 items-center gap-1 rounded-lg px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${
+                edgeDetect
+                  ? 'bg-[var(--accent-soft)] text-[var(--accent)] ring-1 ring-[var(--accent)]/40'
+                  : 'text-[var(--text-muted)] hover:bg-[var(--bg-subtle)]'
+              }`}
+              title="Auto-detect matching regions and stop at contrasting edges (turn off for manual painting)"
+            >
+              <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+              Edges {edgeDetect ? 'On' : 'Off'}
+            </button>
+          </div>
+
+          {/* Right group: Radius slider + Softness / Tolerance slider + Guide */}
+          <div className="flex flex-wrap items-center gap-2.5 sm:flex-nowrap">
+            {brushShape === 'brush' && (
+              <label
+                htmlFor={brushRadiusId}
+                className="inline-flex shrink-0 items-center gap-1.5 text-[11px] font-medium text-[var(--text-muted)]"
+              >
+                Radius
+                <input
+                  id={brushRadiusId}
+                  type="range"
+                  min={4}
+                  max={120}
+                  step={1}
+                  value={brushRadius}
+                  onChange={(e) => setBrushRadius(Number(e.target.value))}
+                  className="brush-range !w-18"
+                />
+                <span className="w-7 text-right tabular-nums text-[var(--text-secondary)]">
+                  {brushRadius}px
+                </span>
+              </label>
+            )}
+
+            {edgeDetect ? (
+              <label
+                htmlFor={edgeTolId}
+                className="inline-flex shrink-0 items-center gap-1.5 text-[11px] font-medium text-[var(--text-muted)]"
+                title="How strictly edge detection stays within similar colors (lower = tighter edges)"
+              >
+                Tol
+                <input
+                  id={edgeTolId}
+                  type="range"
+                  min={8}
+                  max={60}
+                  step={1}
+                  value={edgeTolerance}
+                  onChange={(e) => setEdgeTolerance(Number(e.target.value))}
+                  className="brush-range !w-14"
+                />
+                <span className="w-5 text-right tabular-nums text-[var(--text-secondary)]">
+                  {edgeTolerance}
+                </span>
+              </label>
+            ) : (
+              <label
+                htmlFor={brushSoftnessId}
+                className="inline-flex shrink-0 items-center gap-1.5 text-[11px] font-medium text-[var(--text-muted)]"
+              >
+                Soft
+                <input
+                  id={brushSoftnessId}
+                  type="range"
+                  min={0}
+                  max={100}
+                  step={5}
+                  value={brushSoftness}
+                  onChange={(e) => setBrushSoftness(Number(e.target.value))}
+                  className="brush-range !w-14"
+                />
+                <span className="w-6 text-right tabular-nums text-[var(--text-secondary)]">
+                  {brushSoftness}%
+                </span>
+              </label>
+            )}
+
+            <button
+              type="button"
+              id="brush-guide-btn"
+              aria-pressed={showGuide}
+              onClick={() => setShowGuide((g) => !g)}
+              className={`inline-flex h-7.5 shrink-0 items-center gap-1 rounded-lg px-2 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${
+                showGuide
+                  ? 'bg-[var(--bg-subtle)] text-[var(--text-primary)]'
+                  : 'text-[var(--text-muted)] hover:bg-[var(--bg-subtle)]'
+              }`}
+              title="Show faint original photo behind erased areas"
+            >
+              {showGuide ? (
+                <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+              ) : (
+                <EyeOff className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+              Guide
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Row 3: Backdrop & Export Studio Toolbar */}
       <div
         ref={toolbarRef}
         role="toolbar"
         aria-label="Preview background and export controls"
         aria-controls="compare-preview-stage"
         {...({ focusgroup: 'toolbar wrap' } as Record<string, string>)}
-        className="studio-toolbar flex w-full max-w-[960px] flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2.5 shadow-[0_1px_3px_rgb(0_0_0/0.05)] select-none lg:flex-nowrap"
+        className="studio-toolbar flex w-full max-w-[960px] flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2 shadow-[0_1px_3px_rgb(0_0_0/0.05)] select-none lg:flex-nowrap"
       >
         {/* Background Color Group */}
         <div
@@ -881,10 +1125,14 @@ export function CompareEditor({
 
       <p className="text-center text-xs text-[var(--text-muted)]">
         {mode === 'brush'
-          ? 'Drag to paint · Press [ or ] to resize · Ctrl+Z to undo · Toggle Guide to peek at the original photo.'
+          ? brushShape === 'lasso'
+            ? edgeDetect
+              ? 'Draw a rough loop around an area (e.g. trees behind the dog) — Edges On keeps contrasting parts safe.'
+              : 'Draw any closed loop to fill everything inside · Toggle Edges On for smart color detection · Ctrl+Z to undo.'
+            : 'Drag to paint · Use [ or ] for Radius · Toggle Edges Off for manual strokes · Ctrl+Z to undo.'
           : isTransparent
-            ? 'Drag slider to compare, or switch to Restore / Erase to fix edges. Exports lossless transparent PNG at full resolution.'
-            : `Drag slider to compare, or switch to Restore / Erase to fix edges. Exports full-resolution PNG on ${background.hex}.`}
+            ? 'Drag slider to compare, or switch to Restore / Erase for Brush, Lasso, and smart Edges. Exports lossless PNG.'
+            : `Drag slider to compare, or switch to Restore / Erase for Brush, Lasso, and smart Edges. Exports PNG on ${background.hex}.`}
       </p>
     </section>
   )
