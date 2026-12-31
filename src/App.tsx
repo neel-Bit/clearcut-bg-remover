@@ -305,10 +305,14 @@ export function App() {
   }, [handleFileSelected, phase])
 
   return (
-    <div className="flex min-h-dvh flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+    <div
+      className={`flex min-h-dvh flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)] ${
+        phase === 'done' ? 'lg:h-dvh lg:overflow-hidden' : ''
+      }`}
+    >
       <Header showReset={phase !== 'upload'} onReset={handleReset} onAnnounce={announce} />
 
-      <main className="flex flex-1 flex-col">
+      <main className={`flex flex-1 flex-col ${phase === 'done' ? 'lg:min-h-0' : ''}`}>
         {phase === 'upload' && (
           <UploadView
             errorMessage={errorMessage}

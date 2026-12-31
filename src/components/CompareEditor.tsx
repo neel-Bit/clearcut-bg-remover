@@ -90,6 +90,7 @@ export function CompareEditor({
   const circleSensId = useId()
   const stripePatternId = useId()
 
+  const canvasWellRef = useRef<HTMLDivElement | null>(null)
   const stageRef = useRef<HTMLDivElement | null>(null)
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null)
   const selectionOverlayRef = useRef<HTMLCanvasElement | null>(null)
@@ -115,6 +116,8 @@ export function CompareEditor({
     null,
   )
   const spaceDownRef = useRef(false)
+
+  const [stageFit, setStageFit] = useState<{ width: number; height: number } | null>(null)
 
   const [mode, setMode] = useState<EditorMode>('compare')
   const [brushAction, setBrushAction] = useState<BrushAction>('restore')
@@ -475,6 +478,42 @@ export function CompareEditor({
       y: Math.max(minY, Math.min(0, nextPan.y)),
     }
   }, [])
+
+  // Fit the photo as large as possible inside the open canvas well
+  useEffect(() => {
+    const well = canvasWellRef.current
+    if (!well) return
+
+    const updateFit = () => {
+      const rect = well.getBoundingClientRect()
+      // Leave slight padding for the selection glow frame and unclipped compare handle
+      const availW = Math.max(120, rect.width - 28)
+      const availH = Math.max(120, rect.height - 16)
+      let width = availW
+      let height = width / ratio
+      if (height > availH) {
+        height = availH
+        width = height * ratio
+      }
+      const nextW = Math.max(120, Math.floor(width))
+      const nextH = Math.max(120, Math.floor(height))
+      setStageFit((prev) =>
+        prev && prev.width === nextW && prev.height === nextH
+          ? prev
+          : { width: nextW, height: nextH },
+      )
+      if (zoomRef.current > 1) {
+        const clamped = clampPan(panRef.current, zoomRef.current, nextW, nextH)
+        panRef.current = clamped
+        setPan(clamped)
+      }
+    }
+
+    updateFit()
+    const observer = new ResizeObserver(updateFit)
+    observer.observe(well)
+    return () => observer.disconnect()
+  }, [clampPan, ratio])
 
   const applyZoomAt = useCallback(
     (targetZoom: number, anchorX?: number, anchorY?: number) => {
@@ -1035,205 +1074,29 @@ export function CompareEditor({
           : 'Paint to erase'
 
   return (
-    <section className="fade-up mx-auto flex w-full max-w-5xl flex-1 flex-col items-center justify-center gap-2.5 px-5 py-3.5 sm:px-8 sm:py-4">
-      {/* Row 1: Mode Switcher + History (Circle / Brush modes) or Metadata (Compare mode) */}
-      <div className="flex w-full max-w-[960px] flex-wrap items-center justify-between gap-2">
-        <div
-          role="group"
-          aria-label="Editor mode"
-          className="inline-flex shrink-0 items-center rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1 shadow-xs select-none"
-        >
-          <button
-            type="button"
-            id="mode-compare-btn"
-            aria-pressed={mode === 'compare'}
-            onClick={() => {
-              if (circlePhase === 'working') cancelCircleRemove()
-              setMode('compare')
-            }}
-            className={`inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${
-              mode === 'compare'
-                ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
-                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-            }`}
-          >
-            <SplitSquareHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
-            Compare
-          </button>
-          <button
-            type="button"
-            id="mode-circle-btn"
-            aria-pressed={mode === 'circle'}
-            onClick={() => {
-              setMode('circle')
-              onAnnounce('Circle to Remove active. Roughly circle any area to remove while keeping the object.')
-            }}
-            className={`inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${
-              mode === 'circle'
-                ? 'bg-indigo-600 text-white'
-                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-            }`}
-          >
-            <WandSparkles className="h-3.5 w-3.5" aria-hidden="true" />
-            Circle to Remove
-          </button>
-          <button
-            type="button"
-            id="mode-brush-btn"
-            aria-pressed={mode === 'brush'}
-            onClick={() => {
-              if (circlePhase === 'working') cancelCircleRemove()
-              setMode('brush')
-              onAnnounce('Touch-up mode active. Use Brush or Lasso to restore or erase.')
-            }}
-            className={`inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${
-              mode === 'brush'
-                ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
-                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-            }`}
-          >
-            <Brush className="h-3.5 w-3.5" aria-hidden="true" />
-            Restore / Erase
-          </button>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2 text-xs tabular-nums text-[var(--text-muted)]">
-          {naturalWidth > 0 && naturalHeight > 0 && (
-            <span className={mode !== 'compare' ? 'hidden md:inline' : 'hidden sm:inline'}>
-              {naturalWidth} × {naturalHeight} px
-              {secondsText ? ` · ${secondsText}` : ''}
-              {engineLabel ? ` · ${engineLabel}` : ''}
-            </span>
-          )}
-          {hasEdits && (
-            <span className="rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent)]">
-              Edited
-            </span>
-          )}
-
-          {/* Compact Zoom & Pan controls (available in all modes) */}
-          <div
-            role="group"
-            aria-label="Zoom and pan controls"
-            className="inline-flex items-center gap-0.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5 shadow-xs select-none"
-          >
-            <button
-              type="button"
-              id="zoom-out-btn"
-              onClick={handleZoomOut}
-              disabled={zoom <= MIN_ZOOM}
-              aria-label="Zoom out"
-              title="Zoom out (-)"
-              className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] disabled:opacity-35"
-            >
-              <ZoomOut className="h-3.5 w-3.5" aria-hidden="true" />
-            </button>
-            <button
-              type="button"
-              id="zoom-reset-btn"
-              onClick={handleResetZoom}
-              disabled={zoom <= MIN_ZOOM}
-              aria-label={`Current zoom ${Math.round(zoom * 100)} percent. Click to fit.`}
-              title="Reset zoom to fit (0)"
-              className="inline-flex h-7 min-w-[3.1rem] items-center justify-center rounded-lg px-1.5 text-[11px] font-semibold tabular-nums text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-subtle)] disabled:opacity-70"
-            >
-              {Math.round(zoom * 100)}%
-            </button>
-            <button
-              type="button"
-              id="zoom-in-btn"
-              onClick={handleZoomIn}
-              disabled={zoom >= MAX_ZOOM}
-              aria-label="Zoom in"
-              title="Zoom in (+ or scroll)"
-              className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] disabled:opacity-35"
-            >
-              <ZoomIn className="h-3.5 w-3.5" aria-hidden="true" />
-            </button>
-            <button
-              type="button"
-              id="zoom-pan-btn"
-              aria-pressed={panToolActive && zoom > 1}
-              onClick={() => setPanToolActive((prev) => !prev)}
-              disabled={zoom <= MIN_ZOOM}
-              aria-label="Pan zoomed image"
-              title="Pan image (or hold Space while dragging)"
-              className={`inline-flex h-7 w-7 items-center justify-center rounded-lg transition-colors disabled:opacity-35 ${
-                panToolActive && zoom > 1
-                  ? 'bg-[var(--accent-soft)] text-[var(--accent)] ring-1 ring-[var(--accent)]/40'
-                  : 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]'
-              }`}
-            >
-              <Hand className="h-3.5 w-3.5" aria-hidden="true" />
-            </button>
-          </div>
-
-          {(mode === 'brush' || mode === 'circle') && (
-            <div className="inline-flex items-center gap-0.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5 shadow-xs">
-              <button
-                type="button"
-                id="brush-undo-btn"
-                onClick={handleUndo}
-                disabled={!canUndo || circlePhase === 'working'}
-                aria-label="Undo edit"
-                title="Undo (Ctrl+Z)"
-                className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] disabled:opacity-35"
-              >
-                <Undo2 className="h-3.5 w-3.5" aria-hidden="true" />
-              </button>
-              <button
-                type="button"
-                id="brush-redo-btn"
-                onClick={handleRedo}
-                disabled={!canRedo || circlePhase === 'working'}
-                aria-label="Redo edit"
-                title="Redo (Ctrl+Y)"
-                className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] disabled:opacity-35"
-              >
-                <Redo2 className="h-3.5 w-3.5" aria-hidden="true" />
-              </button>
-              {mode === 'circle' && (
-                <button
-                  type="button"
-                  id="circle-restore-full-btn"
-                  onClick={handleRestoreFullPhoto}
-                  disabled={circlePhase === 'working'}
-                  aria-label="Restore full original photo"
-                  title="Restore full original photo to start circling from scratch"
-                  className="inline-flex h-7 items-center gap-1 rounded-lg px-2 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] disabled:opacity-35"
-                >
-                  <ImageIcon className="h-3 w-3" aria-hidden="true" />
-                  <span className="hidden md:inline">Full photo</span>
-                </button>
-              )}
-              <button
-                type="button"
-                id="brush-reset-btn"
-                onClick={handleResetMask}
-                disabled={!hasEdits || circlePhase === 'working'}
-                aria-label="Reset edits to AI cutout"
-                title="Reset all edits back to AI cutout"
-                className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] disabled:opacity-35"
-              >
-                <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-              </button>
-            </div>
-          )}
-        </div>
-      </div>
-
-      {/* Main Interactive Stage (Outer wrapper keeps slider handle unclipped!) */}
-      <div className="flex w-full justify-center">
+    <section className="fade-up flex w-full flex-1 flex-col gap-3 px-3 py-2.5 sm:px-4 lg:min-h-0 lg:flex-row lg:items-stretch lg:gap-4 lg:overflow-hidden">
+      {/* Main Hero Photo Workspace */}
+      <div
+        ref={canvasWellRef}
+        className="flex min-h-[54vh] min-w-0 flex-1 items-center justify-center lg:min-h-0"
+      >
         <div
           className={`compare-stage-outer relative rounded-[19px] ${
             mode === 'circle' && circlePhase === 'working'
               ? 'selection-glow-frame'
               : 'p-[3px]'
           }`}
-          style={{
-            aspectRatio,
-            width: `min(100%, 860px, calc(${mode !== 'compare' ? '50vh' : '58vh'} * ${ratio.toFixed(4)}))`,
-          }}
+          style={
+            stageFit
+              ? {
+                  width: stageFit.width,
+                  height: stageFit.height,
+                }
+              : {
+                  aspectRatio,
+                  width: `min(100%, calc(78vh * ${ratio.toFixed(4)}))`,
+                }
+          }
         >
           <div
             ref={stageRef}
@@ -1246,7 +1109,7 @@ export function CompareEditor({
             className={`relative h-full w-full overflow-hidden rounded-2xl border select-none ${
               mode === 'circle' && circlePhase === 'working'
                 ? 'border-transparent'
-                : 'border-[var(--border-subtle)] shadow-[0_1px_3px_rgb(0_0_0/0.06),0_16px_40px_rgb(0_0_0/0.09)]'
+                : 'border-[var(--border-subtle)] shadow-[0_1px_3px_rgb(0_0_0/0.06),0_18px_48px_rgb(0_0_0/0.16)]'
             } ${
               zoom > 1 && (panToolActive || isSpaceDown || isPanning)
                 ? isPanning
@@ -1378,8 +1241,12 @@ export function CompareEditor({
               {mode === 'compare' && (
                 <div
                   aria-hidden="true"
-                  className="pointer-events-none absolute inset-y-0 w-px bg-white shadow-[0_0_0_1px_rgb(0_0_0/0.18)]"
-                  style={{ left: `${splitPos}%`, transform: 'translateX(-50%)', width: `${1 / zoom}px` }}
+                  className="pointer-events-none absolute inset-y-0 bg-white shadow-[0_0_0_1px_rgb(0_0_0/0.18)]"
+                  style={{
+                    left: `${splitPos}%`,
+                    transform: 'translateX(-50%)',
+                    width: `${1 / zoom}px`,
+                  }}
                 />
               )}
             </div>
@@ -1541,7 +1408,12 @@ export function CompareEditor({
               <div
                 aria-hidden="true"
                 className="compare-handle pointer-events-none absolute top-1/2 z-20 flex h-10 w-10 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[0_4px_14px_rgb(0_0_0/0.26)]"
-                style={{ left: zoom > 1 ? `clamp(0px, calc(${pan.x}px + ${splitPos * zoom}%), 100%)` : `${splitPos}%` }}
+                style={{
+                  left:
+                    zoom > 1
+                      ? `clamp(0px, calc(${pan.x}px + ${splitPos * zoom}%), 100%)`
+                      : `${splitPos}%`,
+                }}
               >
                 <MoveHorizontal className="h-4 w-4 stroke-[2]" />
               </div>
@@ -1565,29 +1437,102 @@ export function CompareEditor({
         </div>
       </div>
 
-      {/* Row 2 (Circle to Remove Tool Strip) */}
-      {mode === 'circle' && (
-        <div
-          role="group"
-          aria-label="Circle to remove controls"
-          className="flex w-full max-w-[960px] flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-2.5 shadow-xs select-none"
-        >
-          <div className="flex items-center gap-2 text-xs font-medium text-[var(--text-primary)]">
-            <span className="inline-flex h-6 w-6 items-center justify-center rounded-lg bg-indigo-500/12 text-indigo-600 dark:text-indigo-400">
-              <WandSparkles className="h-3.5 w-3.5" aria-hidden="true" />
-            </span>
-            Remove objects
-            <span className="hidden text-[11px] font-normal text-[var(--text-muted)] sm:inline">
-              · keeps the subject safe
-            </span>
-          </div>
+      {/* Slim Right Vertical Studio Sidebar */}
+      <aside
+        aria-label="Editor tools and export controls"
+        className="flex w-full shrink-0 flex-col gap-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 shadow-xs select-none lg:w-[268px] lg:overflow-y-auto"
+      >
+        {/* 1. Mode Switcher (vertical stack) */}
+        <div role="group" aria-label="Editor mode" className="flex flex-col gap-1">
+          <span className="px-1 text-[10px] font-semibold tracking-wider text-[var(--text-muted)] uppercase">
+            Mode
+          </span>
+          <button
+            type="button"
+            id="mode-compare-btn"
+            aria-pressed={mode === 'compare'}
+            onClick={() => {
+              if (circlePhase === 'working') cancelCircleRemove()
+              setMode('compare')
+            }}
+            className={`inline-flex h-8.5 w-full items-center gap-2 rounded-xl px-3 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${
+              mode === 'compare'
+                ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
+                : 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            <SplitSquareHorizontal className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            Compare
+          </button>
+          <button
+            type="button"
+            id="mode-circle-btn"
+            aria-pressed={mode === 'circle'}
+            onClick={() => {
+              setMode('circle')
+              onAnnounce(
+                'Circle to Remove active. Roughly circle any area to remove while keeping the object.',
+              )
+            }}
+            className={`inline-flex h-8.5 w-full items-center gap-2 rounded-xl px-3 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${
+              mode === 'circle'
+                ? 'bg-indigo-600 text-white'
+                : 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            <WandSparkles className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            Circle to Remove
+          </button>
+          <button
+            type="button"
+            id="mode-brush-btn"
+            aria-pressed={mode === 'brush'}
+            onClick={() => {
+              if (circlePhase === 'working') cancelCircleRemove()
+              setMode('brush')
+              onAnnounce('Touch-up mode active. Use Brush or Lasso to restore or erase.')
+            }}
+            className={`inline-flex h-8.5 w-full items-center gap-2 rounded-xl px-3 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${
+              mode === 'brush'
+                ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
+                : 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            <Brush className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            Restore / Erase
+          </button>
+        </div>
 
-          <div className="flex flex-wrap items-center gap-3.5 sm:flex-nowrap">
-            <label
-              htmlFor={circleBrushId}
-              className="inline-flex shrink-0 items-center gap-2 text-[11px] font-medium text-[var(--text-muted)]"
-            >
-              Brush size
+        <hr className="border-[var(--border-subtle)]" />
+
+        {/* 2. Active Mode Controls */}
+        {mode === 'compare' && (
+          <p className="px-1 text-xs leading-relaxed text-[var(--text-muted)]">
+            Drag the handle across the photo to compare original vs cutout. Scroll to zoom in on
+            edges.
+          </p>
+        )}
+
+        {mode === 'circle' && (
+          <div
+            role="group"
+            aria-label="Circle to remove controls"
+            className="flex flex-col gap-2.5"
+          >
+            <div className="flex items-center justify-between px-1">
+              <span className="text-[10px] font-semibold tracking-wider text-[var(--text-muted)] uppercase">
+                Remove objects
+              </span>
+              <span className="text-[11px] text-indigo-600 dark:text-indigo-400">
+                Keeps subject
+              </span>
+            </div>
+
+            <label htmlFor={circleBrushId} className="flex flex-col gap-1 px-1">
+              <span className="flex items-center justify-between text-xs font-medium text-[var(--text-secondary)]">
+                <span>Brush size</span>
+                <span className="tabular-nums text-[var(--text-primary)]">{circleBrushSize}</span>
+              </span>
               <input
                 id={circleBrushId}
                 type="range"
@@ -1596,19 +1541,21 @@ export function CompareEditor({
                 step={1}
                 value={circleBrushSize}
                 onChange={(e) => setCircleBrushSize(Number(e.target.value))}
-                className="brush-range !w-24"
+                className="brush-range !w-full"
               />
-              <span className="w-6 text-right tabular-nums text-[var(--text-primary)]">
-                {circleBrushSize}
-              </span>
             </label>
 
             <label
               htmlFor={circleSensId}
-              className="inline-flex shrink-0 items-center gap-2 text-[11px] font-medium text-[var(--text-muted)]"
+              className="flex flex-col gap-1 px-1"
               title="Lower protects the object more strictly; higher removes more aggressively near edges"
             >
-              Edge snap
+              <span className="flex items-center justify-between text-xs font-medium text-[var(--text-secondary)]">
+                <span>Edge snap</span>
+                <span className="tabular-nums text-[var(--text-primary)]">
+                  {circleSensitivity}%
+                </span>
+              </span>
               <input
                 id={circleSensId}
                 type="range"
@@ -1617,112 +1564,124 @@ export function CompareEditor({
                 step={5}
                 value={circleSensitivity}
                 onChange={(e) => setCircleSensitivity(Number(e.target.value))}
-                className="brush-range !w-20"
+                className="brush-range !w-full"
               />
-              <span className="w-7 text-right tabular-nums text-[var(--text-primary)]">
-                {circleSensitivity}%
-              </span>
             </label>
 
-            <button
-              type="button"
-              id="circle-guide-btn"
-              aria-pressed={showGuide}
-              onClick={() => setShowGuide((g) => !g)}
-              className={`inline-flex h-7.5 shrink-0 items-center gap-1 rounded-lg px-2 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${
-                showGuide
-                  ? 'bg-[var(--bg-subtle)] text-[var(--text-primary)]'
-                  : 'text-[var(--text-muted)] hover:bg-[var(--bg-subtle)]'
-              }`}
-              title="Show faint original photo behind erased areas"
-            >
-              {showGuide ? (
-                <Eye className="h-3.5 w-3.5" aria-hidden="true" />
-              ) : (
-                <EyeOff className="h-3.5 w-3.5" aria-hidden="true" />
-              )}
-              Guide
-            </button>
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                id="circle-guide-btn"
+                aria-pressed={showGuide}
+                onClick={() => setShowGuide((g) => !g)}
+                className={`inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${
+                  showGuide
+                    ? 'border-[var(--border-strong)] bg-[var(--bg-subtle)] text-[var(--text-primary)]'
+                    : 'border-[var(--border-subtle)] text-[var(--text-muted)] hover:bg-[var(--bg-subtle)]'
+                }`}
+                title="Show faint original photo behind erased areas"
+              >
+                {showGuide ? (
+                  <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                ) : (
+                  <EyeOff className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                Guide
+              </button>
+              <button
+                type="button"
+                id="circle-restore-full-btn"
+                onClick={handleRestoreFullPhoto}
+                disabled={circlePhase === 'working'}
+                aria-label="Restore full original photo"
+                title="Restore full original photo to start circling from scratch"
+                className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-[var(--border-subtle)] text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] disabled:opacity-35"
+              >
+                <ImageIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                Full photo
+              </button>
+            </div>
           </div>
-        </div>
-      )}
+        )}
 
-      {/* Row 2 (Brush / Lasso Tool Strip — shown only in Restore / Erase mode) */}
-      {mode === 'brush' && (
-        <div
-          role="group"
-          aria-label="Touch-up brush and lasso controls"
-          className="flex w-full max-w-[960px] flex-wrap items-center justify-between gap-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 shadow-xs select-none lg:flex-nowrap"
-        >
-          {/* Left group: Action (Restore/Erase) + Shape (Brush/Lasso) + Edge Detection */}
-          <div className="flex flex-wrap items-center gap-1.5 sm:flex-nowrap">
-            <button
-              type="button"
-              id="brush-restore-btn"
-              aria-pressed={brushAction === 'restore'}
-              onClick={() => setBrushAction('restore')}
-              className={`inline-flex h-7.5 shrink-0 items-center gap-1 rounded-lg px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${
-                brushAction === 'restore'
-                  ? 'bg-[var(--accent-soft)] text-[var(--accent)] ring-1 ring-[var(--accent)]/40'
-                  : 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'
-              }`}
-              title="Bring back parts the AI accidentally removed"
-            >
-              <Brush className="h-3.5 w-3.5" aria-hidden="true" />
-              Restore
-            </button>
+        {mode === 'brush' && (
+          <div
+            role="group"
+            aria-label="Touch-up brush and lasso controls"
+            className="flex flex-col gap-2.5"
+          >
+            <span className="px-1 text-[10px] font-semibold tracking-wider text-[var(--text-muted)] uppercase">
+              Touch-up
+            </span>
 
-            <button
-              type="button"
-              id="brush-erase-btn"
-              aria-pressed={brushAction === 'erase'}
-              onClick={() => setBrushAction('erase')}
-              className={`inline-flex h-7.5 shrink-0 items-center gap-1 rounded-lg px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${
-                brushAction === 'erase'
-                  ? 'bg-[var(--error-bg)] text-[var(--error-icon)] ring-1 ring-[var(--error-border)]'
-                  : 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'
-              }`}
-              title="Remove extra background parts the AI left behind"
-            >
-              <Eraser className="h-3.5 w-3.5" aria-hidden="true" />
-              Erase
-            </button>
+            {/* Restore / Erase */}
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                id="brush-restore-btn"
+                aria-pressed={brushAction === 'restore'}
+                onClick={() => setBrushAction('restore')}
+                className={`inline-flex h-8 items-center justify-center gap-1.5 rounded-lg text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${
+                  brushAction === 'restore'
+                    ? 'bg-[var(--accent-soft)] text-[var(--accent)] ring-1 ring-[var(--accent)]/40'
+                    : 'bg-[var(--bg-subtle)]/50 text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'
+                }`}
+                title="Bring back parts the AI accidentally removed"
+              >
+                <Brush className="h-3.5 w-3.5" aria-hidden="true" />
+                Restore
+              </button>
+              <button
+                type="button"
+                id="brush-erase-btn"
+                aria-pressed={brushAction === 'erase'}
+                onClick={() => setBrushAction('erase')}
+                className={`inline-flex h-8 items-center justify-center gap-1.5 rounded-lg text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${
+                  brushAction === 'erase'
+                    ? 'bg-[var(--error-bg)] text-[var(--error-icon)] ring-1 ring-[var(--error-border)]'
+                    : 'bg-[var(--bg-subtle)]/50 text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'
+                }`}
+                title="Remove extra background parts the AI left behind"
+              >
+                <Eraser className="h-3.5 w-3.5" aria-hidden="true" />
+                Erase
+              </button>
+            </div>
 
-            <span className="mx-0.5 h-4 border-l border-[var(--border-subtle)]" aria-hidden="true" />
+            {/* Brush / Lasso */}
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                id="shape-brush-btn"
+                aria-pressed={brushShape === 'brush'}
+                onClick={() => setBrushShape('brush')}
+                className={`inline-flex h-8 items-center justify-center gap-1.5 rounded-lg text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${
+                  brushShape === 'brush'
+                    ? 'bg-[var(--bg-subtle)] text-[var(--text-primary)] ring-1 ring-[var(--border-strong)]'
+                    : 'text-[var(--text-muted)] hover:bg-[var(--bg-subtle)]'
+                }`}
+                title="Freehand circular brush"
+              >
+                Brush
+              </button>
+              <button
+                type="button"
+                id="shape-lasso-btn"
+                aria-pressed={brushShape === 'lasso'}
+                onClick={() => setBrushShape('lasso')}
+                className={`inline-flex h-8 items-center justify-center gap-1.5 rounded-lg text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${
+                  brushShape === 'lasso'
+                    ? 'bg-[var(--bg-subtle)] text-[var(--text-primary)] ring-1 ring-[var(--border-strong)]'
+                    : 'text-[var(--text-muted)] hover:bg-[var(--bg-subtle)]'
+                }`}
+                title="Draw a closed loop — fills everything inside (or only matching edges when Edges is ON)"
+              >
+                <Lasso className="h-3.5 w-3.5" aria-hidden="true" />
+                Lasso
+              </button>
+            </div>
 
-            <button
-              type="button"
-              id="shape-brush-btn"
-              aria-pressed={brushShape === 'brush'}
-              onClick={() => setBrushShape('brush')}
-              className={`inline-flex h-7.5 shrink-0 items-center gap-1 rounded-lg px-2 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${
-                brushShape === 'brush'
-                  ? 'bg-[var(--bg-subtle)] text-[var(--text-primary)] ring-1 ring-[var(--border-strong)]'
-                  : 'text-[var(--text-muted)] hover:bg-[var(--bg-subtle)]'
-              }`}
-              title="Freehand circular brush"
-            >
-              Brush
-            </button>
-
-            <button
-              type="button"
-              id="shape-lasso-btn"
-              aria-pressed={brushShape === 'lasso'}
-              onClick={() => setBrushShape('lasso')}
-              className={`inline-flex h-7.5 shrink-0 items-center gap-1 rounded-lg px-2 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${
-                brushShape === 'lasso'
-                  ? 'bg-[var(--bg-subtle)] text-[var(--text-primary)] ring-1 ring-[var(--border-strong)]'
-                  : 'text-[var(--text-muted)] hover:bg-[var(--bg-subtle)]'
-              }`}
-              title="Draw a closed loop — fills everything inside (or only matching edges when Edges is ON)"
-            >
-              <Lasso className="h-3.5 w-3.5" aria-hidden="true" />
-              Lasso
-            </button>
-
-            <span className="mx-0.5 h-4 border-l border-[var(--border-subtle)]" aria-hidden="true" />
-
+            {/* Smart Edges Toggle */}
             <button
               type="button"
               id="edge-detect-toggle-btn"
@@ -1730,30 +1689,29 @@ export function CompareEditor({
               onClick={() => {
                 setEdgeDetect((prev) => {
                   const next = !prev
-                  onAnnounce(next ? 'Smart edge detection turned on' : 'Smart edge detection turned off')
+                  onAnnounce(
+                    next ? 'Smart edge detection turned on' : 'Smart edge detection turned off',
+                  )
                   return next
                 })
               }}
-              className={`inline-flex h-7.5 shrink-0 items-center gap-1 rounded-lg px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${
+              className={`inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-lg text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${
                 edgeDetect
                   ? 'bg-[var(--accent-soft)] text-[var(--accent)] ring-1 ring-[var(--accent)]/40'
-                  : 'text-[var(--text-muted)] hover:bg-[var(--bg-subtle)]'
+                  : 'border border-[var(--border-subtle)] text-[var(--text-muted)] hover:bg-[var(--bg-subtle)]'
               }`}
               title="Auto-detect matching regions and stop at contrasting edges (turn off for manual painting)"
             >
               <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
               Edges {edgeDetect ? 'On' : 'Off'}
             </button>
-          </div>
 
-          {/* Right group: Radius slider + Softness / Tolerance slider + Guide */}
-          <div className="flex flex-wrap items-center gap-2.5 sm:flex-nowrap">
             {brushShape === 'brush' && (
-              <label
-                htmlFor={brushRadiusId}
-                className="inline-flex shrink-0 items-center gap-1.5 text-[11px] font-medium text-[var(--text-muted)]"
-              >
-                Radius
+              <label htmlFor={brushRadiusId} className="flex flex-col gap-1 px-1">
+                <span className="flex items-center justify-between text-xs font-medium text-[var(--text-secondary)]">
+                  <span>Radius</span>
+                  <span className="tabular-nums text-[var(--text-primary)]">{brushRadius}px</span>
+                </span>
                 <input
                   id={brushRadiusId}
                   type="range"
@@ -1762,21 +1720,21 @@ export function CompareEditor({
                   step={1}
                   value={brushRadius}
                   onChange={(e) => setBrushRadius(Number(e.target.value))}
-                  className="brush-range !w-18"
+                  className="brush-range !w-full"
                 />
-                <span className="w-7 text-right tabular-nums text-[var(--text-secondary)]">
-                  {brushRadius}px
-                </span>
               </label>
             )}
 
             {edgeDetect ? (
               <label
                 htmlFor={edgeTolId}
-                className="inline-flex shrink-0 items-center gap-1.5 text-[11px] font-medium text-[var(--text-muted)]"
+                className="flex flex-col gap-1 px-1"
                 title="How strictly edge detection stays within similar colors (lower = tighter edges)"
               >
-                Tol
+                <span className="flex items-center justify-between text-xs font-medium text-[var(--text-secondary)]">
+                  <span>Tolerance</span>
+                  <span className="tabular-nums text-[var(--text-primary)]">{edgeTolerance}</span>
+                </span>
                 <input
                   id={edgeTolId}
                   type="range"
@@ -1785,18 +1743,15 @@ export function CompareEditor({
                   step={1}
                   value={edgeTolerance}
                   onChange={(e) => setEdgeTolerance(Number(e.target.value))}
-                  className="brush-range !w-14"
+                  className="brush-range !w-full"
                 />
-                <span className="w-5 text-right tabular-nums text-[var(--text-secondary)]">
-                  {edgeTolerance}
-                </span>
               </label>
             ) : (
-              <label
-                htmlFor={brushSoftnessId}
-                className="inline-flex shrink-0 items-center gap-1.5 text-[11px] font-medium text-[var(--text-muted)]"
-              >
-                Soft
+              <label htmlFor={brushSoftnessId} className="flex flex-col gap-1 px-1">
+                <span className="flex items-center justify-between text-xs font-medium text-[var(--text-secondary)]">
+                  <span>Softness</span>
+                  <span className="tabular-nums text-[var(--text-primary)]">{brushSoftness}%</span>
+                </span>
                 <input
                   id={brushSoftnessId}
                   type="range"
@@ -1805,11 +1760,8 @@ export function CompareEditor({
                   step={5}
                   value={brushSoftness}
                   onChange={(e) => setBrushSoftness(Number(e.target.value))}
-                  className="brush-range !w-14"
+                  className="brush-range !w-full"
                 />
-                <span className="w-6 text-right tabular-nums text-[var(--text-secondary)]">
-                  {brushSoftness}%
-                </span>
               </label>
             )}
 
@@ -1818,10 +1770,10 @@ export function CompareEditor({
               id="brush-guide-btn"
               aria-pressed={showGuide}
               onClick={() => setShowGuide((g) => !g)}
-              className={`inline-flex h-7.5 shrink-0 items-center gap-1 rounded-lg px-2 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${
+              className={`inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-lg border text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${
                 showGuide
-                  ? 'bg-[var(--bg-subtle)] text-[var(--text-primary)]'
-                  : 'text-[var(--text-muted)] hover:bg-[var(--bg-subtle)]'
+                  ? 'border-[var(--border-strong)] bg-[var(--bg-subtle)] text-[var(--text-primary)]'
+                  : 'border-[var(--border-subtle)] text-[var(--text-muted)] hover:bg-[var(--bg-subtle)]'
               }`}
               title="Show faint original photo behind erased areas"
             >
@@ -1830,80 +1782,180 @@ export function CompareEditor({
               ) : (
                 <EyeOff className="h-3.5 w-3.5" aria-hidden="true" />
               )}
-              Guide
+              {showGuide ? 'Guide On' : 'Guide Off'}
             </button>
           </div>
-        </div>
-      )}
+        )}
 
-      {/* Row 3: Backdrop & Export Studio Toolbar */}
-      <div
-        ref={toolbarRef}
-        role="toolbar"
-        aria-label="Preview background and export controls"
-        aria-controls="compare-preview-stage"
-        {...({ focusgroup: 'toolbar wrap' } as Record<string, string>)}
-        className="studio-toolbar flex w-full max-w-[960px] flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2 shadow-[0_1px_3px_rgb(0_0_0/0.05)] select-none lg:flex-nowrap"
-      >
-        {/* Background Color Group */}
-        <div
-          role="group"
-          aria-label="Preview background"
-          className="flex flex-wrap items-center gap-1.5 sm:flex-nowrap"
-        >
-          <span className="mr-1 text-xs font-medium text-[var(--text-muted)]">Backdrop</span>
+        <hr className="border-[var(--border-subtle)]" />
 
-          <button
-            type="button"
-            id="bg-toggle-transparent"
-            aria-pressed={isTransparent}
-            aria-label="Transparent background"
-            title="Transparent checkerboard"
-            onClick={selectTransparent}
-            className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-subtle)]"
-          >
-            <span
-              aria-hidden="true"
-              className="checkerboard-sm h-3.5 w-3.5 rounded-full border border-[var(--border-strong)]"
-            />
-            Transparent
-          </button>
+        {/* 3. Zoom & History */}
+        <div className="flex flex-col gap-2">
+          <span className="px-1 text-[10px] font-semibold tracking-wider text-[var(--text-muted)] uppercase">
+            View & History
+          </span>
 
-          <button
-            type="button"
-            id="bg-toggle-white"
-            aria-pressed={isWhite}
-            aria-label="White background"
-            title="Solid white (#FFFFFF)"
-            onClick={() => selectPresetHex('#FFFFFF', 'white')}
-            className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-subtle)]"
-          >
-            <span
-              aria-hidden="true"
-              className="h-3.5 w-3.5 rounded-full border border-zinc-300 bg-white"
-            />
-            White
-          </button>
-
-          <button
-            type="button"
-            id="bg-toggle-black"
-            aria-pressed={isBlack}
-            aria-label="Black background"
-            title="Solid black (#000000)"
-            onClick={() => selectPresetHex('#000000', 'black')}
-            className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-subtle)]"
-          >
-            <span
-              aria-hidden="true"
-              className="h-3.5 w-3.5 rounded-full border border-zinc-500 bg-zinc-950"
-            />
-            Black
-          </button>
-
-          {/* Custom Hex Color Picker */}
           <div
-            className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border px-2 transition-colors ${
+            role="group"
+            aria-label="Zoom and pan controls"
+            className="grid grid-cols-4 gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 p-1"
+          >
+            <button
+              type="button"
+              id="zoom-out-btn"
+              onClick={handleZoomOut}
+              disabled={zoom <= MIN_ZOOM}
+              aria-label="Zoom out"
+              title="Zoom out (-)"
+              className="inline-flex h-7 items-center justify-center rounded-lg text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] disabled:opacity-35"
+            >
+              <ZoomOut className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              id="zoom-reset-btn"
+              onClick={handleResetZoom}
+              disabled={zoom <= MIN_ZOOM}
+              aria-label={`Current zoom ${Math.round(zoom * 100)} percent. Click to fit.`}
+              title="Reset zoom to fit (0)"
+              className="inline-flex h-7 items-center justify-center rounded-lg text-[11px] font-semibold tabular-nums text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-surface)] disabled:opacity-75"
+            >
+              {Math.round(zoom * 100)}%
+            </button>
+            <button
+              type="button"
+              id="zoom-in-btn"
+              onClick={handleZoomIn}
+              disabled={zoom >= MAX_ZOOM}
+              aria-label="Zoom in"
+              title="Zoom in (+ or scroll)"
+              className="inline-flex h-7 items-center justify-center rounded-lg text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] disabled:opacity-35"
+            >
+              <ZoomIn className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              id="zoom-pan-btn"
+              aria-pressed={panToolActive && zoom > 1}
+              onClick={() => setPanToolActive((prev) => !prev)}
+              disabled={zoom <= MIN_ZOOM}
+              aria-label="Pan zoomed image"
+              title="Pan image (or hold Space while dragging)"
+              className={`inline-flex h-7 items-center justify-center rounded-lg transition-colors disabled:opacity-35 ${
+                panToolActive && zoom > 1
+                  ? 'bg-[var(--accent-soft)] text-[var(--accent)] ring-1 ring-[var(--accent)]/40'
+                  : 'text-[var(--text-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <Hand className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </div>
+
+          {(mode === 'brush' || mode === 'circle') && (
+            <div className="grid grid-cols-3 gap-1.5">
+              <button
+                type="button"
+                id="brush-undo-btn"
+                onClick={handleUndo}
+                disabled={!canUndo || circlePhase === 'working'}
+                aria-label="Undo edit"
+                title="Undo (Ctrl+Z)"
+                className="inline-flex h-7.5 items-center justify-center gap-1 rounded-lg border border-[var(--border-subtle)] text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] disabled:opacity-35"
+              >
+                <Undo2 className="h-3 w-3" aria-hidden="true" />
+                Undo
+              </button>
+              <button
+                type="button"
+                id="brush-redo-btn"
+                onClick={handleRedo}
+                disabled={!canRedo || circlePhase === 'working'}
+                aria-label="Redo edit"
+                title="Redo (Ctrl+Y)"
+                className="inline-flex h-7.5 items-center justify-center gap-1 rounded-lg border border-[var(--border-subtle)] text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] disabled:opacity-35"
+              >
+                <Redo2 className="h-3 w-3" aria-hidden="true" />
+                Redo
+              </button>
+              <button
+                type="button"
+                id="brush-reset-btn"
+                onClick={handleResetMask}
+                disabled={!hasEdits || circlePhase === 'working'}
+                aria-label="Reset edits to AI cutout"
+                title="Reset all edits back to AI cutout"
+                className="inline-flex h-7.5 items-center justify-center gap-1 rounded-lg border border-[var(--border-subtle)] text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] disabled:opacity-35"
+              >
+                <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                Reset
+              </button>
+            </div>
+          )}
+        </div>
+
+        <hr className="border-[var(--border-subtle)]" />
+
+        {/* 4. Backdrop Preview */}
+        <div
+          ref={toolbarRef}
+          role="toolbar"
+          aria-label="Preview background controls"
+          aria-controls="compare-preview-stage"
+          className="studio-toolbar flex flex-col gap-1.5"
+        >
+          <span className="px-1 text-[10px] font-semibold tracking-wider text-[var(--text-muted)] uppercase">
+            Backdrop
+          </span>
+          <div className="grid grid-cols-3 gap-1.5">
+            <button
+              type="button"
+              id="bg-toggle-transparent"
+              aria-pressed={isTransparent}
+              aria-label="Transparent background"
+              title="Transparent checkerboard"
+              onClick={selectTransparent}
+              className="inline-flex h-8 items-center justify-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-1.5 text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-subtle)]"
+            >
+              <span
+                aria-hidden="true"
+                className="checkerboard-sm h-3 w-3 shrink-0 rounded-full border border-[var(--border-strong)]"
+              />
+              None
+            </button>
+            <button
+              type="button"
+              id="bg-toggle-white"
+              aria-pressed={isWhite}
+              aria-label="White background"
+              title="Solid white (#FFFFFF)"
+              onClick={() => selectPresetHex('#FFFFFF', 'white')}
+              className="inline-flex h-8 items-center justify-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-1.5 text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-subtle)]"
+            >
+              <span
+                aria-hidden="true"
+                className="h-3 w-3 shrink-0 rounded-full border border-zinc-300 bg-white"
+              />
+              White
+            </button>
+            <button
+              type="button"
+              id="bg-toggle-black"
+              aria-pressed={isBlack}
+              aria-label="Black background"
+              title="Solid black (#000000)"
+              onClick={() => selectPresetHex('#000000', 'black')}
+              className="inline-flex h-8 items-center justify-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-1.5 text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-subtle)]"
+            >
+              <span
+                aria-hidden="true"
+                className="h-3 w-3 shrink-0 rounded-full border border-zinc-500 bg-zinc-950"
+              />
+              Black
+            </button>
+          </div>
+
+          <div
+            className={`inline-flex h-8 w-full items-center gap-2 rounded-lg border px-2.5 transition-colors ${
               isCustom
                 ? 'border-[var(--accent)] bg-[var(--accent-soft)]/50 shadow-[0_0_0_2px_var(--accent-soft)]'
                 : 'border-[var(--border-strong)] bg-[var(--bg-surface)]'
@@ -1933,55 +1985,54 @@ export function CompareEditor({
               spellCheck={false}
               autoComplete="off"
               aria-label="Custom background hex color"
-              className="w-[4.25rem] bg-transparent font-mono text-xs font-medium uppercase tracking-tight text-[var(--text-primary)] outline-none"
+              className="min-w-0 flex-1 bg-transparent font-mono text-xs font-medium uppercase tracking-tight text-[var(--text-primary)] outline-none"
             />
+            <span className="text-[10px] text-[var(--text-muted)]">Custom</span>
           </div>
         </div>
 
-        <span
-          role="separator"
-          aria-orientation="vertical"
-          className="hidden h-5 shrink-0 border-l border-[var(--border-subtle)] lg:block"
-        />
-
-        {/* Export Actions Group */}
-        <div role="group" aria-label="Export image" className="flex shrink-0 items-center gap-2">
-          <button
-            type="button"
-            id="editor-change-image-btn"
-            onClick={onChangeImage}
-            className="inline-flex h-8.5 shrink-0 items-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 text-xs font-medium whitespace-nowrap text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-subtle)]"
-          >
-            <ImagePlus className="h-3.5 w-3.5" aria-hidden="true" />
-            Replace
-          </button>
-
+        {/* 5. Export Actions & Metadata (anchored bottom) */}
+        <div className="mt-auto flex flex-col gap-2 pt-1">
           <button
             type="button"
             id="download-png-btn"
             onClick={handleDownload}
             disabled={isExporting}
-            className="inline-flex h-8.5 shrink-0 items-center gap-1.5 rounded-xl bg-[var(--accent)] px-3.5 text-xs font-semibold whitespace-nowrap text-[var(--accent-ink)] shadow-xs transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-60 sm:text-sm"
+            className="inline-flex h-9 w-full items-center justify-center gap-1.5 rounded-xl bg-[var(--accent)] px-3.5 text-sm font-semibold text-[var(--accent-ink)] shadow-xs transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-60"
           >
-            <Download className="h-3.5 w-3.5 sm:h-4 sm:w-4" aria-hidden="true" />
+            <Download className="h-4 w-4" aria-hidden="true" />
             {isExporting ? 'Preparing…' : 'Download PNG'}
           </button>
-        </div>
-      </div>
 
-      <p className="text-center text-xs text-[var(--text-muted)]">
-        {mode === 'circle'
-          ? 'Circle the area to remove roughly · Scroll or +/- to zoom · Space or Hand to pan · [ / ] for size · Ctrl+Z to undo.'
-          : mode === 'brush'
-            ? brushShape === 'lasso'
-              ? edgeDetect
-                ? 'Draw a rough loop around an area · Scroll or +/- to zoom · Space or Hand to pan · Ctrl+Z to undo.'
-                : 'Draw any closed loop to fill inside · Scroll or +/- to zoom · Space or Hand to pan · Ctrl+Z to undo.'
-              : 'Drag to paint · Scroll or +/- to zoom · Space or Hand to pan · [ / ] for Radius · Ctrl+Z to undo.'
-            : isTransparent
-              ? 'Drag slider to compare · Scroll or +/- to zoom · Use Circle to Remove or Restore / Erase to clean edges.'
-              : `Drag slider to compare · Scroll or +/- to zoom · Exports PNG on ${background.hex}.`}
-      </p>
+          <button
+            type="button"
+            id="editor-change-image-btn"
+            onClick={onChangeImage}
+            className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-subtle)]"
+          >
+            <ImagePlus className="h-3.5 w-3.5" aria-hidden="true" />
+            Replace image
+          </button>
+
+          <div className="flex flex-wrap items-center justify-between gap-1 px-0.5 pt-0.5 text-[10px] tabular-nums text-[var(--text-muted)]">
+            {naturalWidth > 0 && naturalHeight > 0 && (
+              <span>
+                {naturalWidth}×{naturalHeight}
+                {secondsText ? ` · ${secondsText}` : ''}
+                {engineLabel ? ` · ${engineLabel}` : ''}
+              </span>
+            )}
+            {hasEdits && (
+              <span className="rounded-full bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent)]">
+                Edited
+              </span>
+            )}
+          </div>
+          <p className="px-0.5 text-[10px] leading-snug text-[var(--text-muted)]">
+            Scroll to zoom · Space or Hand to pan · [ / ] brush size · Ctrl+Z undo
+          </p>
+        </div>
+      </aside>
     </section>
   )
 }

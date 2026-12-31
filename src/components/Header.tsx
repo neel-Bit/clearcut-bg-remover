@@ -63,8 +63,8 @@ export function Header({ showReset, onReset, onAnnounce }: HeaderProps) {
   }
 
   return (
-    <header className="w-full border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/90 backdrop-blur-sm">
-      <div className="mx-auto flex h-16 max-w-6xl items-center justify-between px-5 sm:px-8">
+    <header className="w-full shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/90 backdrop-blur-sm">
+      <div className="mx-auto flex h-12 max-w-[1600px] items-center justify-between px-4 sm:px-6">
         <button
           type="button"
           onClick={onReset}
