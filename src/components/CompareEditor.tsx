@@ -10,6 +10,7 @@ import {
 import {
   Brush,
   Check,
+  Copy,
   Download,
   Eraser,
   Eye,
@@ -31,7 +32,7 @@ import {
 } from 'lucide-react'
 import type { BackgroundPreset, InferenceEngine } from '../types/worker'
 import type { SmartSelectResponse } from '../workers/smartSelect.worker'
-import { downloadEditedPng, normalizeHex } from '../utils/exportPng'
+import { copyEditedPngToClipboard, downloadEditedPng, normalizeHex } from '../utils/exportPng'
 import {
   applyLassoToMask,
   applyRemoveMaskROI,
@@ -109,6 +110,8 @@ export function CompareEditor({
   const smartJobIdRef = useRef(0)
   const pendingApplyTimerRef = useRef<number | null>(null)
   const toastTimerRef = useRef<number | null>(null)
+  const copyTimerRef = useRef<number | null>(null)
+  const lastCopyMessageRef = useRef('')
   const zoomRef = useRef(1)
   const panRef = useRef<Point>({ x: 0, y: 0 })
   const isPanningRef = useRef(false)
@@ -163,6 +166,8 @@ export function CompareEditor({
   const [customHex, setCustomHex] = useState(DEFAULT_CUSTOM_HEX)
   const [hexDraft, setHexDraft] = useState(DEFAULT_CUSTOM_HEX)
   const [isExporting, setIsExporting] = useState(false)
+  const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle')
+  const [copyAnnouncement, setCopyAnnouncement] = useState('')
 
   const naturalWidth = originalImg.naturalWidth
   const naturalHeight = originalImg.naturalHeight
@@ -287,6 +292,9 @@ export function CompareEditor({
       }
       if (toastTimerRef.current !== null) {
         window.clearTimeout(toastTimerRef.current)
+      }
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current)
       }
       if (smartWorkerRef.current) {
         smartWorkerRef.current.terminate()
@@ -593,11 +601,60 @@ export function CompareEditor({
     return () => stage.removeEventListener('wheel', onWheel)
   }, [applyZoomAt])
 
-  // Keyboard shortcuts across modes (Zoom + / - / 0, hold Space to pan, Undo/Redo, [ ] size, Esc cancel)
+  const handleCopyImage = useCallback(async () => {
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = null
+    }
+    setCopyState('idle')
+    setCopyAnnouncement('')
+
+    const report = (ok: boolean, msg: string) => {
+      let message = msg
+      if (message === lastCopyMessageRef.current) message += '\u00A0'
+      lastCopyMessageRef.current = message
+      setCopyState(ok ? 'copied' : 'failed')
+      window.requestAnimationFrame(() => setCopyAnnouncement(message))
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopyState('idle')
+        setCopyAnnouncement('')
+        copyTimerRef.current = null
+      }, 2200)
+    }
+
+    try {
+      await copyEditedPngToClipboard({
+        originalImg,
+        maskCanvas: maskCanvasRef.current,
+        background,
+      })
+      report(true, 'Image copied to clipboard')
+    } catch {
+      const supported = typeof ClipboardItem === 'function' && Boolean(navigator.clipboard?.write)
+      report(
+        false,
+        supported
+          ? 'Copy failed — try again or download PNG'
+          : 'Copy not supported in this browser — use Download PNG',
+      )
+    }
+  }, [background, originalImg])
+
+  // Keyboard shortcuts across modes (Zoom + / - / 0, hold Space to pan, Ctrl+C copy, Undo/Redo, [ ] size, Esc cancel)
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return
+
+      const mod = event.metaKey || event.ctrlKey
+      if (mod && event.key.toLowerCase() === 'c' && !event.shiftKey && !event.altKey) {
+        const selected = window.getSelection()?.toString()
+        if (!selected) {
+          event.preventDefault()
+          void handleCopyImage()
+          return
+        }
+      }
 
       if (event.code === 'Space' && !event.repeat && zoomRef.current > 1) {
         event.preventDefault()
@@ -630,7 +687,6 @@ export function CompareEditor({
 
       if (mode !== 'brush' && mode !== 'circle') return
 
-      const mod = event.metaKey || event.ctrlKey
       if (mod && event.key.toLowerCase() === 'z' && !event.shiftKey) {
         event.preventDefault()
         handleUndo()
@@ -680,6 +736,7 @@ export function CompareEditor({
   }, [
     cancelCircleRemove,
     circlePhase,
+    handleCopyImage,
     handleRedo,
     handleResetZoom,
     handleUndo,
@@ -2006,6 +2063,46 @@ export function CompareEditor({
 
           <button
             type="button"
+            id="copy-image-btn"
+            onClick={() => void handleCopyImage()}
+            data-copied={copyState === 'copied' ? '' : undefined}
+            data-failed={copyState === 'failed' ? '' : undefined}
+            className={`inline-flex min-h-8.5 w-full items-center justify-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${
+              copyState === 'copied'
+                ? 'border-emerald-500/50 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                : copyState === 'failed'
+                  ? 'border-[var(--error-border)] bg-[var(--error-bg)] text-[var(--error-icon)]'
+                  : 'border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]'
+            }`}
+          >
+            {copyState === 'copied' ? (
+              <>
+                <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                Copied
+              </>
+            ) : copyState === 'failed' ? (
+              <>
+                <X className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                Copy failed
+              </>
+            ) : (
+              <>
+                <Copy className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                Copy image
+              </>
+            )}
+          </button>
+          <span
+            role="status"
+            className={`px-1 text-center text-[11px] font-medium transition-opacity duration-150 ${
+              copyAnnouncement ? 'opacity-100' : 'sr-only opacity-0'
+            } ${copyState === 'failed' ? 'text-[var(--error-icon)]' : 'text-emerald-600 dark:text-emerald-400'}`}
+          >
+            {copyAnnouncement}
+          </span>
+
+          <button
+            type="button"
             id="editor-change-image-btn"
             onClick={onChangeImage}
             className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-subtle)]"
@@ -2029,7 +2126,7 @@ export function CompareEditor({
             )}
           </div>
           <p className="px-0.5 text-[10px] leading-snug text-[var(--text-muted)]">
-            Scroll to zoom · Space or Hand to pan · [ / ] brush size · Ctrl+Z undo
+            Scroll to zoom · Space or Hand to pan · Ctrl+C copy · Ctrl+Z undo
           </p>
         </div>
       </aside>
