@@ -1,4 +1,4 @@
-# Clearcut — Private AI Background Remover
+# NeelCut — Private AI Background Remover
 
 A client-side AI background remover built with **React**, **TypeScript**, **Vite**, **Tailwind CSS**, and **`@imgly/background-removal`** running in a dedicated Web Worker with **WebGPU acceleration** (automatic multi-threaded WebAssembly fallback).
 

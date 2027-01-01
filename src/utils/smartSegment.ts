@@ -1,5 +1,5 @@
 /**
- * Perceptual, lighting-tolerant edge-aware segmentation engine for Clearcut.
+ * Perceptual, lighting-tolerant edge-aware segmentation engine for NeelCut.
  *
  * Replaces fragile single-RGB flood fills with:
  *   1. CIE L*a*b* color space (de-weights lightness so shaded & sunlit skin or

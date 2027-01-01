@@ -69,7 +69,7 @@ export function Header({ showReset, onReset, onAnnounce }: HeaderProps) {
           type="button"
           onClick={onReset}
           className="group flex items-center gap-2.5 rounded-lg py-1 pr-2 text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]"
-          aria-label="Clearcut home"
+          aria-label="NeelCut home"
         >
           <span
             aria-hidden="true"
@@ -81,7 +81,7 @@ export function Header({ showReset, onReset, onAnnounce }: HeaderProps) {
             <span className="rounded-[2px] bg-[var(--bg-canvas)]/35" />
           </span>
           <span className="text-[1.0625rem] font-semibold tracking-[-0.02em] text-[var(--text-primary)]">
-            Clearcut
+            NeelCut
           </span>
         </button>
 

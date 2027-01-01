@@ -1,4 +1,4 @@
-# Beginner's Guide to Running and Deploying Clearcut
+# Beginner's Guide to Running and Deploying NeelCut
 
 Welcome! This guide assumes you have **never** run or published a website before. Everything is explained step by step in plain English.
 
@@ -6,7 +6,7 @@ Welcome! This guide assumes you have **never** run or published a website before
 
 ## What is this app?
 
-**Clearcut** is an AI background remover that runs completely inside your web browser (like Chrome, Edge, Safari, or Firefox).
+**NeelCut** is an AI background remover that runs completely inside your web browser (like Chrome, Edge, Safari, or Firefox).
 
 - Your photos are **never uploaded** to any server — they stay on your computer.
 - The **very first time** you remove a background, your browser downloads a small AI brain (about 85 MB) from the internet and saves it locally. After that, every image works much faster and reuses the saved model.
@@ -86,7 +86,7 @@ You do **not** need to install Node.js or run `npm install` again! Just:
 
 ## Part 3: Put Your App Online for Free
 
-When you're ready to share your app with friends or open it from any device via a real website link (like `https://my-clearcut.netlify.app`), pick **one** of the free options below.
+When you're ready to share your app with friends or open it from any device via a real website link (like `https://my-neelcut.netlify.app`), pick **one** of the free options below.
 
 ### Option 1: Netlify Drag-and-Drop (Easiest — No GitHub Needed!)
 
